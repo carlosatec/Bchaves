@@ -65,11 +65,13 @@ test: $(BUILD_DIR)/crypto_test $(BUILD_DIR)/simd_test $(BUILD_DIR)/cuckoo_test $
 	$(BUILD_DIR)/stress_test
 	$(BUILD_DIR)/e2e_test
 
-debug: CXXFLAGS = -std=c++17 -g -O0 -Wall -Wextra -DDEBUG $(ARCH_FLAGS)
-debug: all
+debug:
+	rm -f $(BUILD_DIR)/address $(BUILD_DIR)/bsgs $(BUILD_DIR)/kangaroo
+	$(MAKE) CXXFLAGS="-std=c++17 -g -O0 -Wall -Wextra -DDEBUG $(ARCH_FLAGS)" all
 
-asan: CXXFLAGS = -std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra $(ARCH_FLAGS)
-asan: test
+asan:
+	rm -f $(BUILD_DIR)/crypto_test $(BUILD_DIR)/simd_test $(BUILD_DIR)/cuckoo_test $(BUILD_DIR)/stress_test $(BUILD_DIR)/e2e_test
+	$(MAKE) CXXFLAGS="-std=c++17 -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined -Wall -Wextra $(ARCH_FLAGS)" test
 
 verify-formal:
 	@if command -v lake >/dev/null 2>&1; then \

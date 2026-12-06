@@ -9,9 +9,11 @@ The core of the engine is tested against known constants and edge cases for the 
 
 ### Running the Test Suite
 ```bash
-make test
-make asan
+# Full clean build, release test suite, and ASan/UBSan verification
+make clean && make all && make test && make asan
 ```
+
+Individual targets are also available (`make test` and `make asan`). Running `make asan` automatically forces recompilation of the test binaries with `-fsanitize=address,undefined` while preserving release `-O3` engine binaries in `build/`.
 
 ### Test Suites & Coverage
 1. **`crypto_test` (`tests/crypto_test.cpp`)**:

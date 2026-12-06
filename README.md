@@ -26,14 +26,8 @@
 git clone https://github.com/carlosatec/Bchaves
 cd Bchaves
 
-# Build all search engines (address, bsgs, kangaroo)
-make all
-
-# Run full validation suite (crypto_test, simd_test, cuckoo_test, stress_test, e2e_test)
-make test
-
-# Run test suite under AddressSanitizer + UndefinedBehaviorSanitizer
-make asan
+# Run full validation pipeline (clean release build + all tests + ASan/UBSan)
+make clean && make all && make test && make asan
 
 # Optional: check Lean 4 formal proofs in formal/ (requires elan/lake)
 make verify-formal
