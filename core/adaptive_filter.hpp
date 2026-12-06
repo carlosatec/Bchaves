@@ -91,8 +91,12 @@ private:
     }
 
     inline size_t alt_index(size_t i, uint16_t fp) const {
-        // Multiplicador de mistura rápido para o índice alternativo
-        return (i ^ (static_cast<size_t>(fp) * 0x5bd1e995)) & m_bucket_mask;
+        // Avalanche mix em fp + bit 0 forçado a 1 para garantir involução e i2 != i1 (para >= 2 buckets)
+        uint64_t h = static_cast<uint64_t>(fp) * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        return (i ^ (static_cast<size_t>(h) | 1ULL)) & m_bucket_mask;
     }
 
     bool insert_internal(uint16_t fp, size_t i1);

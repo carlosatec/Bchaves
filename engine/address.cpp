@@ -134,7 +134,10 @@ bool load_targets(const std::filesystem::path& path, AddressMatcher& matcher, co
              std::array<std::uint8_t, 20> h;
              std::copy(entry.payload.begin(), entry.payload.end(), h.begin());
              matcher.hashes.push_back(h);
-             matcher.filter->insert(h.data());
+             if (!matcher.filter->insert(h.data())) {
+                 std::cerr << "[E] Falha ao inserir alvo no AdaptiveCuckooFilter.\n";
+                 return false;
+             }
         }
     }
     std::sort(matcher.hashes.begin(), matcher.hashes.end());
@@ -340,22 +343,17 @@ void run_hybrid_worker(
                                         match_key = bchaves::core::mod_mul(match_key, lambda_factor, bchaves::core::kCurveOrder);
                                     }
                                     
+                                    const bool checked_is_odd = is_compress
+                                        ? (parity_override == 0x03)
+                                        : (parity_override == 3 ? !pts[u].y.is_odd() : pts[u].y.is_odd());
+
                                     if (endo_variant == 0) {
-                                        // Para o base, o pts[u].y gerado inicialmente dita qual a paridade verdadeira para `match_key`
-                                        // Se estamos checando uma paridade *diferente* do pts[u].y, então é -k
-                                        bool real_is_odd = pts[u].y.is_odd();
-                                        bool checked_is_odd = (parity_override == 0x03 || parity_override == 3);
-                                        if (real_is_odd != checked_is_odd) {
+                                        if (pts[u].y.is_odd() != checked_is_odd) {
                                             match_key = bchaves::core::kCurveOrder - match_key;
                                         }
                                     } else {
-                                        // Para endo, a gente tem um Y que também pode ser diferente.
-                                        // Em teoria, temos que gerar o Y verdadeiro do endo para saber se é k ou -k.
-                                        // A forma mais segura é gerar o ponto público de match_key e comparar!
                                         bchaves::core::Secp256k1Point pub = bchaves::core::secp256k1_multiply(match_key);
-                                        bool match_is_odd = pub.y.is_odd();
-                                        bool target_is_odd = (parity_override == 0x03 || parity_override == 3);
-                                        if (match_is_odd != target_is_odd) {
+                                        if (pub.y.is_odd() != checked_is_odd) {
                                             match_key = bchaves::core::kCurveOrder - match_key;
                                         }
                                     }
@@ -644,7 +642,7 @@ int run_address(const bchaves::system::AddressOptions& options) {
             if (checkpoint.worker_currents.size() == num_threads) {
                 state->next_key = bytes32_to_bigint(checkpoint.worker_currents[i]);
             } else {
-                state->next_key = start + (bchaves::core::BigInt(i) * bchaves::core::BigInt(num_threads));
+                state->next_key = start + bchaves::core::BigInt(i);
             }
             sequential_worker_states.push_back(std::move(state));
         }
@@ -688,9 +686,9 @@ int run_address(const bchaves::system::AddressOptions& options) {
                 bchaves::core::BigInt step_g_key(num_threads);
                 bchaves::core::Secp256k1Point step_g = bchaves::core::secp256k1_multiply(step_g_key);
 
-                bchaves::core::PointJacobian batch_p[kBatchSize];
-                bchaves::core::Secp256k1Point batch_affine[kBatchSize];
-                bchaves::core::BigInt batch_keys[kBatchSize];
+                std::vector<bchaves::core::PointJacobian> batch_p(kBatchSize);
+                std::vector<bchaves::core::Secp256k1Point> batch_affine(kBatchSize);
+                std::vector<bchaves::core::BigInt> batch_keys(kBatchSize);
 
                 while (current <= end && !found.load()) {
                     if (g_interrupt_requested) break;
@@ -708,7 +706,7 @@ int run_address(const bchaves::system::AddressOptions& options) {
                         break;
                     }
 
-                    bchaves::core::batch_normalize(batch_p, batch_affine, valid_batch_size);
+                    bchaves::core::batch_normalize(batch_p.data(), batch_affine.data(), valid_batch_size);
 
                     std::uint8_t batch_sha_out[8][32];
                     std::uint8_t batch_ripemd_out[8][20];

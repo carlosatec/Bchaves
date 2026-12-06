@@ -13,8 +13,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 namespace bchaves::system {
@@ -131,14 +133,26 @@ bool save_checkpoint(const std::filesystem::path& file, const CheckpointState& s
     append_worker_currents(buffer, state.worker_currents);
     append_u32(buffer, bchaves::core::crc32(buffer));
 
-    std::ofstream out(file, std::ios::binary);
-    if (!out) {
-        error = "nao foi possivel abrir arquivo de checkpoint para escrita";
-        return false;
+    std::filesystem::path tmp_file = file;
+    tmp_file += ".tmp";
+    {
+        std::ofstream out(tmp_file, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            error = "nao foi possivel abrir arquivo temporario de checkpoint para escrita";
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
+        out.flush();
+        if (!out) {
+            error = "falha ao gravar checkpoint";
+            return false;
+        }
     }
-    out.write(reinterpret_cast<const char*>(buffer.data()), static_cast<std::streamsize>(buffer.size()));
-    if (!out) {
-        error = "falha ao gravar checkpoint";
+    std::error_code ec;
+    std::filesystem::rename(tmp_file, file, ec);
+    if (ec) {
+        std::filesystem::remove(tmp_file, ec);
+        error = "falha ao substituir checkpoint de forma atomica";
         return false;
     }
     return true;
@@ -190,6 +204,10 @@ bool load_checkpoint(const std::filesystem::path& file, CheckpointState& state, 
         error = "checkpoint truncado ao ler algoritmo";
         return false;
     }
+    if (offset + 16u > payload.size()) {
+        error = "checkpoint truncado ao ler parametros";
+        return false;
+    }
     state.mode = static_cast<SearchMode>(read_u32(payload, offset));
     state.type = static_cast<SearchType>(read_u32(payload, offset));
     state.threads = read_u32(payload, offset);
@@ -200,8 +218,8 @@ bool load_checkpoint(const std::filesystem::path& file, CheckpointState& state, 
         error = "checkpoint com numero invalido de threads (max 256)";
         return false;
     }
-    if (state.batch_size > 1024) {
-        error = "checkpoint com batch_size invalido (max 1024)";
+    if (state.batch_size > 1048576u) {
+        error = "checkpoint com batch_size invalido (max 1048576)";
         return false;
     }
 
@@ -217,7 +235,7 @@ bool load_checkpoint(const std::filesystem::path& file, CheckpointState& state, 
     std::memcpy(state.current.data(), payload.data() + offset, state.current.size());
     offset += state.current.size();
     if (version >= 5u) {
-        if (offset + state.current_aux.size() + 32u > payload.size()) {
+        if (offset + state.current_aux.size() + 48u > payload.size()) {
             error = "checkpoint truncado ao ler estado extendido";
             return false;
         }

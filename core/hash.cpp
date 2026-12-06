@@ -373,11 +373,17 @@ void Sha256::hash8(const std::uint8_t* const data[8], std::size_t length, std::u
         __m256i W[64];
         const __m256i zero = _mm256_setzero_si256();
 
+        auto load_u32 = [](const std::uint8_t* ptr) -> std::int32_t {
+            std::int32_t v;
+            std::memcpy(&v, ptr, sizeof(v));
+            return v;
+        };
+
         #define LOAD_W(i) _mm256_set_epi32( \
-            *(const std::uint32_t*)(data[7] + i*4), *(const std::uint32_t*)(data[6] + i*4), \
-            *(const std::uint32_t*)(data[5] + i*4), *(const std::uint32_t*)(data[4] + i*4), \
-            *(const std::uint32_t*)(data[3] + i*4), *(const std::uint32_t*)(data[2] + i*4), \
-            *(const std::uint32_t*)(data[1] + i*4), *(const std::uint32_t*)(data[0] + i*4))
+            load_u32(data[7] + (i)*4), load_u32(data[6] + (i)*4), \
+            load_u32(data[5] + (i)*4), load_u32(data[4] + (i)*4), \
+            load_u32(data[3] + (i)*4), load_u32(data[2] + (i)*4), \
+            load_u32(data[1] + (i)*4), load_u32(data[0] + (i)*4))
 
         #define SHR(x, n) _mm256_srli_epi32(x, n)
         #define ROTR(x, n) _mm256_or_si256(_mm256_srli_epi32(x, n), _mm256_slli_epi32(x, 32 - n))

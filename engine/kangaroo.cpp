@@ -61,6 +61,7 @@ struct KangarooTrap {
 struct MappedFile {
     void* data = nullptr;
     size_t size = 0;
+    std::vector<uint8_t> fallback_buf;
 
     MappedFile() = default;
     ~MappedFile() { unmap(); }
@@ -80,7 +81,19 @@ struct MappedFile {
         close(fd);
         return data != MAP_FAILED;
 #else
-        return false; // Fallback para outras plataformas não-linux (ex: native windows)
+        std::ifstream in(path, std::ios::binary | std::ios::ate);
+        if (!in.is_open()) return false;
+        const std::streamsize file_size = in.tellg();
+        if (file_size <= 0) return false;
+        fallback_buf.resize(static_cast<size_t>(file_size));
+        in.seekg(0, std::ios::beg);
+        if (!in.read(reinterpret_cast<char*>(fallback_buf.data()), file_size)) {
+            fallback_buf.clear();
+            return false;
+        }
+        data = fallback_buf.data();
+        size = fallback_buf.size();
+        return true;
 #endif
     }
 
@@ -88,6 +101,7 @@ struct MappedFile {
 #ifdef __linux__
         if (data && data != MAP_FAILED) munmap(data, size);
 #endif
+        fallback_buf.clear();
         data = nullptr;
         size = 0;
     }
@@ -215,12 +229,28 @@ static bool restore_worker_states(const bchaves::system::CheckpointState& checkp
     return true;
 }
 
-void init_jump_table() {
-    bchaves::core::BigInt d(1);
-    for(int i=0; i<64; ++i) {
+int compute_range_bits(const bchaves::core::BigInt& range_width) {
+    int width_bits = 0;
+    for (int limb = 3; limb >= 0; --limb) {
+        if (range_width.limbs[limb] != 0) {
+            width_bits = limb * 64 + (63 - __builtin_clzll(range_width.limbs[limb]));
+            break;
+        }
+    }
+    return width_bits;
+}
+
+void init_jump_table(const bchaves::core::BigInt& range_width) {
+    const int width_bits = compute_range_bits(range_width);
+    const int max_exp = std::clamp(width_bits / 2 + 2, 4, 63);
+    const int span = std::min(21, max_exp + 1);
+    const int min_exp = max_exp - span + 1;
+
+    for (int i = 0; i < 64; ++i) {
+        const int exp = min_exp + (i % span);
+        const bchaves::core::BigInt d = bchaves::core::BigInt(1) << static_cast<std::size_t>(exp);
         g_jump_table[i].distance = d;
         g_jump_table[i].point = bchaves::core::secp256k1_multiply(d);
-        d = d << 1;
     }
 }
 
@@ -476,20 +506,33 @@ void dump_shards_to_disk(const std::string& trap_dir,
         }
         std::sort(sorted_keys.begin(), sorted_keys.end());
 
-        // 4. Reescrever o arquivo completo com o merge ordenado
-        std::ofstream out(filename, std::ios::binary | std::ios::trunc);
-        if (!out) continue;
+        // 4. Reescrever o arquivo temporário e substituir atomicamente
+        const std::string tmp_filename = filename + ".tmp";
+        {
+            std::ofstream out(tmp_filename, std::ios::binary | std::ios::trunc);
+            if (!out) continue;
 
-        write_trap_header(out, range_start, range_end);
-        for (const auto& key : sorted_keys) {
-            const auto* trap_ptr = merged.find(key);
-            const auto& trap = *trap_ptr;
-            out.write(reinterpret_cast<const char*>(key.x.limbs.data()), 32);
-            uint8_t odd = key.odd ? 1 : 0;
-            out.write(reinterpret_cast<const char*>(&odd), 1);
-            out.write(reinterpret_cast<const char*>(trap.distance.limbs.data()), 32);
-            uint8_t wild = trap.is_wild ? 1 : 0;
-            out.write(reinterpret_cast<const char*>(&wild), 1);
+            write_trap_header(out, range_start, range_end);
+            for (const auto& key : sorted_keys) {
+                const auto* trap_ptr = merged.find(key);
+                const auto& trap = *trap_ptr;
+                out.write(reinterpret_cast<const char*>(key.x.limbs.data()), 32);
+                uint8_t odd = key.odd ? 1 : 0;
+                out.write(reinterpret_cast<const char*>(&odd), 1);
+                out.write(reinterpret_cast<const char*>(trap.distance.limbs.data()), 32);
+                uint8_t wild = trap.is_wild ? 1 : 0;
+                out.write(reinterpret_cast<const char*>(&wild), 1);
+            }
+            out.flush();
+            if (!out) {
+                std::filesystem::remove(tmp_filename, ec);
+                continue;
+            }
+        }
+        std::filesystem::rename(tmp_filename, filename, ec);
+        if (ec) {
+            std::filesystem::remove(tmp_filename, ec);
+            continue;
         }
         total_dumped += merged.size();
     }
@@ -544,7 +587,13 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
         bchaves::core::parse_big_int(options.range.substr(colon + 1).c_str(), range_end);
     }
 
-    init_jump_table();
+    const bchaves::core::BigInt range_width = (range_end >= range_start)
+        ? (range_end - range_start + bchaves::core::BigInt(1))
+        : bchaves::core::BigInt(1);
+    const int width_bits = compute_range_bits(range_width);
+    const uint32_t dp_bits = static_cast<uint32_t>(std::clamp(width_bits / 4 + 2, 8, 20));
+    const uint64_t dp_mask = (dp_bits >= 64) ? ~0ULL : ((1ULL << dp_bits) - 1ULL);
+    init_jump_table(range_width);
     
     // Alvo Y (Ponto Secp256k1)
     AddressMatcher matcher_placeholder;
@@ -575,7 +624,8 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
 
     // Cuckoo Filter dimensionado para o total esperado (RAM + Disco).
     // Usamos ~10% da RAM livre para o filtro. Cada slot usa ~2 bytes (16-bit tag).
-    uint64_t filter_cap = std::max((uint64_t)100000000ULL, (uint64_t)((effective_ram / 10) / 2));
+    const uint64_t filter_floor = (options.max_ram_mb > 0) ? 1000000ULL : 100000000ULL;
+    uint64_t filter_cap = std::max(filter_floor, static_cast<uint64_t>((effective_ram / 10) / 2));
     auto trap_filter = std::make_unique<bchaves::core::AdaptiveCuckooFilter>(filter_cap, hw);
 
     std::cout << "[+] Limite de RAM: " << (effective_ram / 1024 / 1024) << " MB\n";
@@ -706,6 +756,7 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
         const uint32_t wild_count = static_cast<uint32_t>((kFleetSize * options.wild_ratio) / 100);
         for(size_t i=0; i<kFleetSize; ++i) local_fleet.is_wild[i] = (i < wild_count);
 
+        const auto active_backend = bchaves::core::fleet::get_dispatcher().active_backend;
         const size_t lanes = bchaves::core::fleet::get_dispatcher().lanes;
 
         struct PendingDp {
@@ -742,34 +793,52 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
                 }
             }
 
+            auto try_resolve_collision = [&](const PendingDp& dp, const KangarooTrap& other) -> bool {
+                if (other.is_wild == dp.is_wild) return false;
+                // Tame.distance already includes range_end; Wild.distance is offset from target_y.
+                const bchaves::core::BigInt candidate = dp.is_wild
+                    ? (other.distance - dp.distance)
+                    : (dp.distance - other.distance);
+                if (candidate_matches_target(candidate, target_y)) {
+                    std::lock_guard<std::mutex> slock(sol_mtx);
+                    solution = candidate;
+                    found = true;
+                    return true;
+                }
+                return false;
+            };
+
             for (std::size_t n = 0; n < local_dp_count; ++n) {
                 const uint64_t h = trap_filter_hash(local_dps[n].key);
-                auto& shard = shards[h % 64];
-                std::lock_guard<std::mutex> lock(shard.mtx);
-
-                KangarooTrap other;
-                if (shard.table->lookup(local_dps[n].key.x, local_dps[n].key.odd, other.distance, other.is_wild)) {
-                    if (other.is_wild != local_dps[n].is_wild) {
-                        bchaves::core::BigInt candidate;
-                        if (local_dps[n].is_wild) {
-                            candidate = range_end + other.distance - local_dps[n].distance;
-                        } else {
-                            candidate = range_end + local_dps[n].distance - other.distance;
+                const int shard_idx = static_cast<int>(h % 64);
+                auto& shard = shards[shard_idx];
+                bool matched_in_ram = false;
+                {
+                    std::lock_guard<std::mutex> lock(shard.mtx);
+                    KangarooTrap other;
+                    if (shard.table->lookup(local_dps[n].key.x, local_dps[n].key.odd, other.distance, other.is_wild)) {
+                        matched_in_ram = true;
+                        if (try_resolve_collision(local_dps[n], other)) {
+                            local_dp_count = 0;
+                            return;
                         }
-                        if (candidate_matches_target(candidate, target_y)) {
-                            std::lock_guard<std::mutex> slock(sol_mtx);
-                            solution = candidate;
-                            found = true;
+                    } else {
+                        shard.table->insert(local_dps[n].key.x,
+                                            local_dps[n].key.odd,
+                                            local_dps[n].distance,
+                                            local_dps[n].is_wild);
+                        total_traps_in_ram.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+
+                if (!matched_in_ram && persist_traps && local_dps[n].filter_maybe_present) {
+                    KangarooTrap disk_other;
+                    if (lookup_trap_on_disk(trap_dir, shard_idx, local_dps[n].key, disk_other, range_start, range_end)) {
+                        if (try_resolve_collision(local_dps[n], disk_other)) {
                             local_dp_count = 0;
                             return;
                         }
                     }
-                } else {
-                    shard.table->insert(local_dps[n].key.x,
-                                        local_dps[n].key.odd,
-                                        local_dps[n].distance,
-                                        local_dps[n].is_wild);
-                    total_traps_in_ram.fetch_add(1, std::memory_order_relaxed);
                 }
             }
 
@@ -777,75 +846,66 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
         };
 
         while(!g_stop_requested && !found.load(std::memory_order_relaxed)) {
-            // 1. Fase de Saltos (Vetorizada via SoA)
+            // 1. Fase de Saltos (Vetorizada via SoA, salto determinístico por lane)
             for (size_t i = 0; i < kFleetSize; i += lanes) {
-                // Selecionar o salto baseado no primeiro lane do sub-lote
-                // (Heurística: todos os lanes do sub-lote usam o mesmo salto para permitir SIMD)
-                uint32_t jump_idx = local_fleet.x[0][i] % 64;
-                const auto& jump = g_jump_table[jump_idx];
+                const bchaves::core::Secp256k1Point* lane_jumps[8] = {};
                 
-                // 1.1 Atualizar distâncias para TODO o sub-lote
+                // 1.1 Selecionar o salto de cada lane e atualizar suas distâncias
                 for (size_t l = 0; l < lanes; ++l) {
+                    const uint32_t jump_idx = static_cast<uint32_t>(local_fleet.x[0][i + l] % 64);
+                    const auto& jump = g_jump_table[jump_idx];
+                    lane_jumps[l] = &jump.point;
+
                     bchaves::core::BigInt dist_i;
-                    for(int limb=0; limb<4; ++limb) dist_i.limbs[limb] = local_fleet.d[limb][i+l];
+                    for (int limb = 0; limb < 4; ++limb) dist_i.limbs[limb] = local_fleet.d[limb][i + l];
                     dist_i += jump.distance;
-                    for(int limb=0; limb<4; ++limb) local_fleet.d[limb][i+l] = dist_i.limbs[limb];
+                    for (int limb = 0; limb < 4; ++limb) local_fleet.d[limb][i + l] = dist_i.limbs[limb];
                 }
                 
-                // 1.2 Kernel de Adição de Pontos (SIMD ou Escalar)
-                if (lanes == 4) {
-                    #if defined(__AVX2__)
-                    bchaves::core::fleet::add_fleet_avx2(local_fleet, i, jump.point);
-                    #else
-                    // Fallback escalar se compilado sem AVX2 mas lanes detectado (não deve ocorrer)
-                    for (size_t l = 0; l < 4; ++l) {
+                // 1.2 Kernel de Adição de Pontos (SIMD por lane ou Escalar para todos os lanes)
+                auto scalar_add_lanes = [&](size_t count) {
+                    for (size_t l = 0; l < count; ++l) {
                         bchaves::core::PointJacobian p_jac;
-                        for(int limb=0; limb<4; ++limb) {
-                            p_jac.x.limbs[limb] = local_fleet.x[limb][i+l];
-                            p_jac.y.limbs[limb] = local_fleet.y[limb][i+l];
-                            p_jac.z.limbs[limb] = local_fleet.z[limb][i+l];
+                        for (int limb = 0; limb < 4; ++limb) {
+                            p_jac.x.limbs[limb] = local_fleet.x[limb][i + l];
+                            p_jac.y.limbs[limb] = local_fleet.y[limb][i + l];
+                            p_jac.z.limbs[limb] = local_fleet.z[limb][i + l];
                         }
-                        p_jac = bchaves::core::add_points_mixed(p_jac, jump.point);
-                        for(int limb=0; limb<4; ++limb) {
-                            local_fleet.x[limb][i+l] = p_jac.x.limbs[limb];
-                            local_fleet.y[limb][i+l] = p_jac.y.limbs[limb];
-                            local_fleet.z[limb][i+l] = p_jac.z.limbs[limb];
+                        p_jac = bchaves::core::add_points_mixed(p_jac, *lane_jumps[l]);
+                        for (int limb = 0; limb < 4; ++limb) {
+                            local_fleet.x[limb][i + l] = p_jac.x.limbs[limb];
+                            local_fleet.y[limb][i + l] = p_jac.y.limbs[limb];
+                            local_fleet.z[limb][i + l] = p_jac.z.limbs[limb];
                         }
                     }
+                };
+
+                if (active_backend == bchaves::core::fleet::BackendType::AVX512 && lanes == 8) {
+                    #if defined(__AVX512F__)
+                    bchaves::core::fleet::add_fleet_avx512(local_fleet, i, lane_jumps);
+                    #else
+                    scalar_add_lanes(lanes);
                     #endif
-                } else if (lanes == 2) {
-                    #if defined(__SSE4_1__)
-                    bchaves::core::fleet::add_fleet_sse4(local_fleet, i, jump.point);
+                } else if (active_backend == bchaves::core::fleet::BackendType::AVX2 && lanes == 4) {
+                    #if defined(__AVX2__)
+                    bchaves::core::fleet::add_fleet_avx2(local_fleet, i, lane_jumps);
                     #else
-                    for (size_t l = 0; l < 2; ++l) {
-                        bchaves::core::PointJacobian p_jac;
-                        for(int limb=0; limb<4; ++limb) {
-                            p_jac.x.limbs[limb] = local_fleet.x[limb][i+l];
-                            p_jac.y.limbs[limb] = local_fleet.y[limb][i+l];
-                            p_jac.z.limbs[limb] = local_fleet.z[limb][i+l];
-                        }
-                        p_jac = bchaves::core::add_points_mixed(p_jac, jump.point);
-                        for(int limb=0; limb<4; ++limb) {
-                            local_fleet.x[limb][i+l] = p_jac.x.limbs[limb];
-                            local_fleet.y[limb][i+l] = p_jac.y.limbs[limb];
-                            local_fleet.z[limb][i+l] = p_jac.z.limbs[limb];
-                        }
-                    }
+                    scalar_add_lanes(lanes);
+                    #endif
+                } else if (active_backend == bchaves::core::fleet::BackendType::ARM64 && lanes == 2) {
+                    #if defined(__aarch64__) && defined(__ARM_NEON)
+                    bchaves::core::fleet::add_fleet_arm64(local_fleet, i, lane_jumps);
+                    #else
+                    scalar_add_lanes(lanes);
+                    #endif
+                } else if (active_backend == bchaves::core::fleet::BackendType::SSE4 && lanes == 2) {
+                    #if defined(__SSE4_1__)
+                    bchaves::core::fleet::add_fleet_sse4(local_fleet, i, lane_jumps);
+                    #else
+                    scalar_add_lanes(lanes);
                     #endif
                 } else {
-                    // Escalar (lanes == 1)
-                    bchaves::core::PointJacobian p_jac;
-                    for(int limb=0; limb<4; ++limb) {
-                        p_jac.x.limbs[limb] = local_fleet.x[limb][i];
-                        p_jac.y.limbs[limb] = local_fleet.y[limb][i];
-                        p_jac.z.limbs[limb] = local_fleet.z[limb][i];
-                    }
-                    p_jac = bchaves::core::add_points_mixed(p_jac, jump.point);
-                    for(int limb=0; limb<4; ++limb) {
-                        local_fleet.x[limb][i] = p_jac.x.limbs[limb];
-                        local_fleet.y[limb][i] = p_jac.y.limbs[limb];
-                        local_fleet.z[limb][i] = p_jac.z.limbs[limb];
-                    }
+                    scalar_add_lanes(lanes);
                 }
             }
 
@@ -869,11 +929,11 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
 
 #if defined(__AVX512F__)
             {
-                const __m512i mask16 = _mm512_set1_epi64(0xFFFFULL);
+                const __m512i mask_dp = _mm512_set1_epi64(dp_mask);
                 const __m512i zero = _mm512_setzero_si512();
                 for (size_t i = 0; i < kFleetSize; i += 8) {
                     __m512i x0 = _mm512_loadu_si512(&local_fleet.x[0][i]);
-                    __m512i masked = _mm512_and_si512(x0, mask16);
+                    __m512i masked = _mm512_and_si512(x0, mask_dp);
                     __mmask8 hits = _mm512_cmpeq_epi64_mask(masked, zero);
                     if (hits == 0) continue; // Fast path: nenhum DP neste bloco de 8
                     // Slow path: extrair posições dos bits ativos
@@ -887,11 +947,11 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
             }
 #elif defined(__AVX2__)
             {
-                const __m256i mask16 = _mm256_set1_epi64x(0xFFFFULL);
+                const __m256i mask_dp = _mm256_set1_epi64x(static_cast<long long>(dp_mask));
                 const __m256i zero = _mm256_setzero_si256();
                 for (size_t i = 0; i < kFleetSize; i += 4) {
                     __m256i x0 = _mm256_loadu_si256((__m256i*)&local_fleet.x[0][i]);
-                    __m256i masked = _mm256_and_si256(x0, mask16);
+                    __m256i masked = _mm256_and_si256(x0, mask_dp);
                     __m256i cmp = _mm256_cmpeq_epi64(masked, zero);
                     int movmask = _mm256_movemask_epi8(cmp);
                     if (movmask == 0) continue; // Fast path: nenhum DP neste bloco de 4
@@ -907,7 +967,7 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
 #else
             // Fallback escalar
             for (size_t i = 0; i < kFleetSize; ++i) {
-                if ((local_fleet.x[0][i] & 0xFFFFULL) == 0) {
+                if ((local_fleet.x[0][i] & dp_mask) == 0) {
                     PROCESS_DISTINGUISHED_POINT(i);
                 }
             }

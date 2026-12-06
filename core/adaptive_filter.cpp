@@ -43,8 +43,9 @@ void batch_lookup_scalar(const uint16_t* buckets, size_t mask, const uint16_t* f
 } // namespace
 
 AdaptiveCuckooFilter::AdaptiveCuckooFilter(size_t num_items, const system::HardwareInfo& hw) {
-    // Calcula capacidade (potência de 2)
-    size_t num_buckets = (num_items / kEntriesPerBucket) * 1.25; // 80% load factor
+    // Calcula capacidade (potência de 2), garantindo ao menos 2 buckets para sets pequenos
+    size_t min_buckets = ((num_items + kEntriesPerBucket - 1) / kEntriesPerBucket);
+    size_t num_buckets = std::max<size_t>(2, (min_buckets * 5) / 4 + 1);
     m_capacity_pow2 = 1;
     while (m_capacity_pow2 < num_buckets) m_capacity_pow2 <<= 1;
     m_bucket_mask = m_capacity_pow2 - 1;
@@ -138,8 +139,9 @@ bool AdaptiveCuckooFilter::insert(const uint8_t* hash160) {
         return true;
     }
     
-    // Cuckoo Displacement usando um PRNG simples (Xorshift64) para ser rápido e determinístico por thread
-    uint64_t rng = reinterpret_cast<uintptr_t>(hash160); 
+    // Cuckoo Displacement usando um PRNG simples (Xorshift64) semeado pelo item
+    uint64_t rng = static_cast<uint64_t>(i1) ^ (static_cast<uint64_t>(fp) << 16) ^ 0x9e3779b97f4a7c15ULL;
+    if (rng == 0) rng = 0x9e3779b97f4a7c15ULL;
     size_t cur_i = i1;
     for (size_t n = 0; n < kMaxCuckooCount; ++n) {
         // Xorshift64
