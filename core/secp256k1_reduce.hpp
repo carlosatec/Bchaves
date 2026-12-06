@@ -32,10 +32,10 @@ struct Wide256 {
 inline void reduce_p256_scalar(uint64_t* limbs) {
     // P = 2^256 - 2^32 - 977
     const uint64_t P[4] = {
-        0xFFFFFFFFFFFFFF43ULL, // lo
+        0xFFFFFFFEFFFFFC2FULL, // lo
         0xFFFFFFFFFFFFFFFFULL,
         0xFFFFFFFFFFFFFFFFULL,
-        0xFFFFFFFEFFFFFFFFULL  // hi
+        0xFFFFFFFFFFFFFFFFULL  // hi
     };
     
     // Simplificado: Subtração condicional (assume valor < 2P)

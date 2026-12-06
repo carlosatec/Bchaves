@@ -42,133 +42,154 @@ inline void mul64x64_full(__m128i a, __m128i b, __m128i& r_lo, __m128i& r_hi) {
     __m128i hh = _mm_mul_epu32(a_hi, b_hi);
 
     __m128i mid = _mm_add_epi64(lh, hl);
+    // Carry out of lh + hl goes into bit 32 of r_hi
+    __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
+    __m128i mid_carry = _mm_cmpgt_epi64(_mm_xor_si128(lh, sign_mask), _mm_xor_si128(mid, sign_mask));
     __m128i mid_lo = _mm_slli_epi64(mid, 32);
-    __m128i mid_hi = _mm_srli_epi64(mid, 32);
+    __m128i mid_hi = _mm_or_si128(_mm_srli_epi64(mid, 32), _mm_slli_epi64(_mm_and_si128(mid_carry, _mm_set1_epi64x(1)), 32));
 
     r_lo = _mm_add_epi64(ll, mid_lo);
-    
-    __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
-    __m128i r_lo_s = _mm_xor_si128(r_lo, sign_mask);
-    __m128i ll_s = _mm_xor_si128(ll, sign_mask);
-    __m128i carry = _mm_cmpgt_epi64(ll_s, r_lo_s); // -1 if r_lo < ll
-    
+    __m128i carry = _mm_cmpgt_epi64(_mm_xor_si128(ll, sign_mask), _mm_xor_si128(r_lo, sign_mask));
+
     r_hi = _mm_add_epi64(hh, mid_hi);
     r_hi = _mm_sub_epi64(r_hi, carry); // subtract -1 (adds 1)
 }
 
 /**
- * Adição 256-bit com propagação de carry.
+ * Adição 256-bit com propagação exata de carry (retorna máscara -1/0 por lane).
  */
-inline void add_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
-    __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
-    __m128i carry = _mm_setzero_si128();
+inline __m128i add_sse4_carry(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
+    const __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i carry = zero;
 
     for (int i = 0; i < 4; ++i) {
         __m128i ai = a[i];
-        __m128i bi = b[i];
-        __m128i sum = _mm_add_epi64(ai, bi);
-        sum = _mm_sub_epi64(sum, carry);
-        
-        __m128i sum_s = _mm_xor_si128(sum, sign_mask);
-        __m128i ai_s = _mm_xor_si128(ai, sign_mask);
-        carry = _mm_cmpgt_epi64(ai_s, sum_s); 
+        __m128i s0 = _mm_add_epi64(ai, b[i]);
+        __m128i sum = _mm_sub_epi64(s0, carry);
+
+        __m128i c0 = _mm_cmpgt_epi64(_mm_xor_si128(ai, sign_mask), _mm_xor_si128(s0, sign_mask));
+        __m128i c1 = _mm_and_si128(_mm_cmpeq_epi64(sum, zero), carry);
+        carry = _mm_or_si128(c0, c1);
         r[i] = sum;
     }
+    return carry;
+}
+
+inline void add_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
+    (void)add_sse4_carry(r, a, b);
 }
 
 /**
- * Subtração 256-bit com propagação de borrow.
+ * Subtração 256-bit com propagação exata de borrow (retorna máscara -1/0 por lane).
  */
-inline void sub_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
-    __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
-    __m128i borrow = _mm_setzero_si128();
+inline __m128i sub_sse4_borrow(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
+    const __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i borrow = zero;
 
     for (int i = 0; i < 4; ++i) {
         __m128i ai = a[i];
         __m128i bi = b[i];
-        __m128i diff = _mm_sub_epi64(ai, bi);
-        diff = _mm_add_epi64(diff, borrow);
-        
-        __m128i ai_s = _mm_xor_si128(ai, sign_mask);
-        __m128i bi_s = _mm_xor_si128(bi, sign_mask);
-        borrow = _mm_cmpgt_epi64(bi_s, ai_s);
+        __m128i d0 = _mm_sub_epi64(ai, bi);
+        __m128i diff = _mm_add_epi64(d0, borrow);
+
+        __m128i b0 = _mm_cmpgt_epi64(_mm_xor_si128(bi, sign_mask), _mm_xor_si128(ai, sign_mask));
+        __m128i b1 = _mm_and_si128(_mm_cmpeq_epi64(d0, zero), borrow);
+        borrow = _mm_or_si128(b0, b1);
         r[i] = diff;
+    }
+    return borrow;
+}
+
+inline void sub_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
+    (void)sub_sse4_borrow(r, a, b);
+}
+
+inline void reduce_canonical_sse4(fe_sse4& r) {
+    const __m128i zero = _mm_setzero_si128();
+    fe_sse4 c_vec = { _mm_set1_epi64x(0x1000003D1ULL), zero, zero, zero };
+    fe_sse4 rp;
+    __m128i ge_p = add_sse4_carry(rp, r, c_vec);
+    for (int i = 0; i < 4; ++i) {
+        r[i] = _mm_or_si128(_mm_and_si128(ge_p, rp[i]), _mm_andnot_si128(ge_p, r[i]));
     }
 }
 
 inline void add_mod_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
-    add_sse4(r, a, b);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i c1 = add_sse4_carry(r, a, b);
+    fe_sse4 c_vec = { _mm_and_si128(c1, _mm_set1_epi64x(0x1000003D1ULL)), zero, zero, zero };
+    add_sse4(r, r, c_vec);
+    reduce_canonical_sse4(r);
 }
 
 inline void sub_mod_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
-    fe_sse4 p_limbs = {
-        _mm_set1_epi64x(0xFFFFFFFFFFFFFF43ULL),
-        _mm_set1_epi64x(0xFFFFFFFFFFFFFFFFULL),
-        _mm_set1_epi64x(0xFFFFFFFFFFFFFFFFULL),
-        _mm_set1_epi64x(0xFFFFFFFEFFFFFFFFULL)
-    };
-    fe_sse4 t;
-    add_sse4(t, a, p_limbs);
-    sub_sse4(r, t, b);
+    const __m128i zero = _mm_setzero_si128();
+    __m128i br = sub_sse4_borrow(r, a, b);
+    fe_sse4 c_vec = { _mm_and_si128(br, _mm_set1_epi64x(0x1000003D1ULL)), zero, zero, zero };
+    sub_sse4(r, r, c_vec);
 }
 
 inline void mul_mod_sse4(fe_sse4& r, const fe_sse4& a, const fe_sse4& b) {
+    const __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i one = _mm_set1_epi64x(1);
+
     __m128i acc[8];
-    for(int i=0; i<8; ++i) acc[i] = _mm_setzero_si128();
+    for (int i = 0; i < 8; ++i) acc[i] = zero;
 
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
             __m128i lo, hi;
             mul64x64_full(a[i], b[j], lo, hi);
-            
-            __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
-            __m128i old_acc = acc[i+j];
-            acc[i+j] = _mm_add_epi64(acc[i+j], lo);
-            __m128i c = _mm_cmpgt_epi64(_mm_xor_si128(old_acc, sign_mask), _mm_xor_si128(acc[i+j], sign_mask));
-            
-            __m128i hi_plus_carry = _mm_sub_epi64(hi, c);
-            int k = i + j + 1;
-            while (k < 8) {
+
+            __m128i old_acc = acc[i + j];
+            acc[i + j] = _mm_add_epi64(old_acc, lo);
+            __m128i c = _mm_cmpgt_epi64(_mm_xor_si128(old_acc, sign_mask), _mm_xor_si128(acc[i + j], sign_mask));
+
+            __m128i carry_val = _mm_sub_epi64(hi, c);
+            for (int k = i + j + 1; k < 8; ++k) {
                 __m128i old_k = acc[k];
-                acc[k] = _mm_add_epi64(acc[k], hi_plus_carry);
+                acc[k] = _mm_add_epi64(old_k, carry_val);
                 __m128i ck = _mm_cmpgt_epi64(_mm_xor_si128(old_k, sign_mask), _mm_xor_si128(acc[k], sign_mask));
                 if (_mm_movemask_epi8(ck) == 0) break;
-                hi_plus_carry = _mm_set1_epi64x(1);
-                k++;
+                carry_val = _mm_and_si128(ck, one);
             }
         }
     }
 
-    // Modular Reduction: 2^256 = 2^32 + 977 mod P
-    __m128i k_977 = _mm_set1_epi64x(977);
+    // Modular Reduction: 2^256 ≡ 2^32 + 977 (mod P)
+    __m128i acc5[5] = { acc[0], acc[1], acc[2], acc[3], zero };
+    const __m128i k_c = _mm_set1_epi64x(0x1000003D1ULL);
+
     for (int i = 0; i < 4; ++i) {
-        __m128i h = acc[i+4];
-        
-        // h * 977
         __m128i p_lo, p_hi;
-        mul64x64_full(h, k_977, p_lo, p_hi);
-        
-        // h * 2^32
-        __m128i s_lo = _mm_slli_epi64(h, 32);
-        __m128i s_hi = _mm_srli_epi64(h, 32);
-        
-        fe_sse4 to_add = { _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128(), _mm_setzero_si128() };
-        to_add[0] = _mm_add_epi64(p_lo, s_lo);
-        // Carry from to_add[0]
-        __m128i sign_mask = _mm_set1_epi64x(0x8000000000000000ULL);
-        __m128i c0 = _mm_cmpgt_epi64(_mm_xor_si128(p_lo, sign_mask), _mm_xor_si128(to_add[0], sign_mask));
-        
-        to_add[1] = _mm_add_epi64(p_hi, s_hi);
-        to_add[1] = _mm_sub_epi64(to_add[1], c0);
-        
-        // Add to_add to acc limbs
-        fe_sse4 current_acc;
-        for(int l=0; l<4; ++l) current_acc[l] = acc[l];
-        add_sse4(current_acc, current_acc, to_add);
-        for(int l=0; l<4; ++l) acc[l] = current_acc[l];
+        mul64x64_full(acc[i + 4], k_c, p_lo, p_hi);
+
+        __m128i old_i = acc5[i];
+        acc5[i] = _mm_add_epi64(old_i, p_lo);
+        __m128i c0 = _mm_cmpgt_epi64(_mm_xor_si128(old_i, sign_mask), _mm_xor_si128(acc5[i], sign_mask));
+
+        __m128i carry_val = _mm_sub_epi64(p_hi, c0);
+        for (int k = i + 1; k < 5; ++k) {
+            __m128i old_k = acc5[k];
+            acc5[k] = _mm_add_epi64(old_k, carry_val);
+            __m128i ck = _mm_cmpgt_epi64(_mm_xor_si128(old_k, sign_mask), _mm_xor_si128(acc5[k], sign_mask));
+            if (_mm_movemask_epi8(ck) == 0) break;
+            carry_val = _mm_and_si128(ck, one);
+        }
     }
-    
-    for(int i=0; i<4; ++i) r[i] = acc[i];
+
+    // Fold top limb acc5[4] (< 2^34) back into limbs 0..1
+    __m128i f_lo, f_hi;
+    mul64x64_full(acc5[4], k_c, f_lo, f_hi);
+    fe_sse4 low4 = { acc5[0], acc5[1], acc5[2], acc5[3] };
+    fe_sse4 fold4 = { f_lo, f_hi, zero, zero };
+    __m128i c_fold = add_sse4_carry(r, low4, fold4);
+    fe_sse4 ov_vec = { _mm_and_si128(c_fold, k_c), zero, zero, zero };
+    add_sse4(r, r, ov_vec);
+    reduce_canonical_sse4(r);
 }
 
 inline void square_mod_sse4(fe_sse4& r, const fe_sse4& a) {
@@ -200,11 +221,11 @@ inline ProjectivePoint point_add_sse4(ProjectivePoint p1, ProjectivePoint p2) {
     square_mod_sse4(h2, h);
     mul_mod_sse4(h3, h2, h);
     mul_mod_sse4(u1h2, u1, h2);
-    
+
     fe_sse4 r2, u1h2_2;
     square_mod_sse4(r2, r_val);
     add_mod_sse4(u1h2_2, u1h2, u1h2);
-    
+
     sub_mod_sse4(res.x, r2, h3);
     sub_mod_sse4(res.x, res.x, u1h2_2);
 

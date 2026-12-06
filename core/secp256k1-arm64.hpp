@@ -44,113 +44,141 @@ inline void mul64x64_full(uint64x2_t a, uint64x2_t b, uint64x2_t& r_lo, uint64x2
     uint64x2_t hh = vmull_u32(a32h, b32h);
 
     uint64x2_t mid = vaddq_u64(lh, hl);
+    uint64x2_t mid_carry = vcltq_u64(mid, lh); // all-1s if lh + hl overflowed
     uint64x2_t mid_lo = vshlq_n_u64(mid, 32);
-    uint64x2_t mid_hi = vshrq_n_u64(mid, 32);
+    uint64x2_t mid_hi = vorrq_u64(vshrq_n_u64(mid, 32), vshlq_n_u64(vandq_u64(mid_carry, vdupq_n_u64(1)), 32));
 
     r_lo = vaddq_u64(ll, mid_lo);
-    r_hi = vaddq_u64(hh, mid_hi);
-    
     uint64x2_t carry = vcltq_u64(r_lo, ll);
-    r_hi = vaddq_u64(r_hi, vnegq_s64(vreinterpretq_s64_u64(carry)));
+    r_hi = vaddq_u64(hh, mid_hi);
+    r_hi = vsubq_u64(r_hi, carry); // subtract all-1s (-1) adds 1
 }
 
 /**
- * @brief Adição 256-bit unrolled.
+ * @brief Adição 256-bit com propagação exata de carry (retorna máscara all-1s/0 por lane).
  */
+inline uint64x2_t add_arm64_carry(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
+    const uint64x2_t zero = vdupq_n_u64(0);
+    uint64x2_t carry = zero;
+    for (int i = 0; i < 4; ++i) {
+        uint64x2_t s0 = vaddq_u64(a[i], b[i]);
+        uint64x2_t sum = vsubq_u64(s0, carry);
+        uint64x2_t c0 = vcltq_u64(s0, a[i]);
+        uint64x2_t c1 = vandq_u64(vceqq_u64(sum, zero), carry);
+        carry = vorrq_u64(c0, c1);
+        r[i] = sum;
+    }
+    return carry;
+}
+
 inline void add_arm64(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
-    uint64x2_t s0 = vaddq_u64(a[0], b[0]);
-    uint64x2_t c0 = vshrq_n_u64(vcltq_u64(s0, a[0]), 63);
-    
-    uint64x2_t s1 = vaddq_u64(a[1], b[1]);
-    s1 = vaddq_u64(s1, c0);
-    uint64x2_t c1 = vshrq_n_u64(vorrq_u64(vcltq_u64(s1, a[1]), vandq_u64(vceqq_u64(s1, a[1]), c0)), 63);
-    
-    uint64x2_t s2 = vaddq_u64(a[2], b[2]);
-    s2 = vaddq_u64(s2, c1);
-    uint64x2_t c2 = vshrq_n_u64(vorrq_u64(vcltq_u64(s2, a[2]), vandq_u64(vceqq_u64(s2, a[2]), c1)), 63);
-    
-    uint64x2_t s3 = vaddq_u64(a[3], b[3]);
-    s3 = vaddq_u64(s3, c2);
-    
-    r[0] = s0; r[1] = s1; r[2] = s2; r[3] = s3;
+    (void)add_arm64_carry(r, a, b);
 }
 
 /**
- * @brief Subtração 256-bit unrolled.
+ * @brief Subtração 256-bit com propagação exata de borrow (retorna máscara all-1s/0 por lane).
  */
+inline uint64x2_t sub_arm64_borrow(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
+    const uint64x2_t zero = vdupq_n_u64(0);
+    uint64x2_t borrow = zero;
+    for (int i = 0; i < 4; ++i) {
+        uint64x2_t d0 = vsubq_u64(a[i], b[i]);
+        uint64x2_t diff = vaddq_u64(d0, borrow);
+        uint64x2_t b0 = vcltq_u64(a[i], b[i]);
+        uint64x2_t b1 = vandq_u64(vceqq_u64(d0, zero), borrow);
+        borrow = vorrq_u64(b0, b1);
+        r[i] = diff;
+    }
+    return borrow;
+}
+
 inline void sub_arm64(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
-    uint64x2_t d0 = vsubq_u64(a[0], b[0]);
-    uint64x2_t b0 = vshrq_n_u64(vcltq_u64(a[0], b[0]), 63);
-    
-    uint64x2_t d1 = vsubq_u64(a[1], b[1]);
-    d1 = vsubq_u64(d1, b0);
-    uint64x2_t b1 = vshrq_n_u64(vorrq_u64(vcltq_u64(a[1], b[1]), vandq_u64(vceqq_u64(a[1], b[1]), b0)), 63);
-    
-    uint64x2_t d2 = vsubq_u64(a[2], b[2]);
-    d2 = vsubq_u64(d2, b1);
-    uint64x2_t b2 = vshrq_n_u64(vorrq_u64(vcltq_u64(a[2], b[2]), vandq_u64(vceqq_u64(a[2], b[2]), b1)), 63);
-    
-    uint64x2_t d3 = vsubq_u64(a[3], b[3]);
-    d3 = vsubq_u64(d3, b2);
-    
-    r[0] = d0; r[1] = d1; r[2] = d2; r[3] = d3;
+    (void)sub_arm64_borrow(r, a, b);
+}
+
+inline void reduce_canonical_arm64(fe_arm64& r) {
+    const uint64x2_t zero = vdupq_n_u64(0);
+    fe_arm64 c_vec = { vdupq_n_u64(0x1000003D1ULL), zero, zero, zero };
+    fe_arm64 rp;
+    uint64x2_t ge_p = add_arm64_carry(rp, r, c_vec);
+    for (int i = 0; i < 4; ++i) {
+        r[i] = vbslq_u64(ge_p, rp[i], r[i]);
+    }
 }
 
 inline void add_mod_arm64(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
-    add_arm64(r, a, b);
+    const uint64x2_t zero = vdupq_n_u64(0);
+    uint64x2_t c1 = add_arm64_carry(r, a, b);
+    fe_arm64 c_vec = { vandq_u64(c1, vdupq_n_u64(0x1000003D1ULL)), zero, zero, zero };
+    add_arm64(r, r, c_vec);
+    reduce_canonical_arm64(r);
 }
 
 inline void sub_mod_arm64(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
-    static const fe_arm64 p_limbs = {
-        vdupq_n_u64(0xFFFFFFFFFFFFFF43ULL),
-        vdupq_n_u64(0xFFFFFFFFFFFFFFFFULL),
-        vdupq_n_u64(0xFFFFFFFFFFFFFFFFULL),
-        vdupq_n_u64(0xFFFFFFFEFFFFFFFFULL)
-    };
-    fe_arm64 t;
-    add_arm64(t, a, p_limbs);
-    sub_arm64(r, t, b);
+    const uint64x2_t zero = vdupq_n_u64(0);
+    uint64x2_t br = sub_arm64_borrow(r, a, b);
+    fe_arm64 c_vec = { vandq_u64(br, vdupq_n_u64(0x1000003D1ULL)), zero, zero, zero };
+    sub_arm64(r, r, c_vec);
 }
 
 /**
  * @brief Multiplicação modular Secp256k1 otimizada para NEON.
  */
 inline void mul_mod_arm64(fe_arm64& r, const fe_arm64& a, const fe_arm64& b) {
-    uint64x2_t acc[8] = { vdupq_n_u64(0) };
-    
-    // Unrolled 4x4 multiplication
+    const uint64x2_t zero = vdupq_n_u64(0);
+    const uint64x2_t one = vdupq_n_u64(1);
+    uint64x2_t acc[8] = { zero, zero, zero, zero, zero, zero, zero, zero };
+
     for (int i = 0; i < 4; ++i) {
-        uint64x2_t carry = vdupq_n_u64(0);
         for (int j = 0; j < 4; ++j) {
             uint64x2_t lo, hi;
             mul64x64_full(a[i], b[j], lo, hi);
-            
-            uint64x2_t old_acc = acc[i+j];
-            acc[i+j] = vaddq_u64(vaddq_u64(acc[i+j], lo), carry);
-            carry = vaddq_u64(hi, vshrq_n_u64(vcltq_u64(acc[i+j], old_acc), 63));
+
+            uint64x2_t old_acc = acc[i + j];
+            acc[i + j] = vaddq_u64(old_acc, lo);
+            uint64x2_t c = vcltq_u64(acc[i + j], old_acc);
+
+            uint64x2_t carry_val = vsubq_u64(hi, c);
+            for (int k = i + j + 1; k < 8; ++k) {
+                uint64x2_t old_k = acc[k];
+                acc[k] = vaddq_u64(old_k, carry_val);
+                uint64x2_t ck = vcltq_u64(acc[k], old_k);
+                if (vmaxvq_u32(vreinterpretq_u32_u64(ck)) == 0) break;
+                carry_val = vandq_u64(ck, one);
+            }
         }
-        acc[i+4] = carry;
-    }
-    
-    // Fast reduction for Secp256k1
-    // p = 2^256 - 2^32 - 977
-    uint64x2_t c_val = vdupq_n_u64(977);
-    for (int i = 0; i < 4; ++i) {
-        uint64x2_t h = acc[i+4];
-        uint64x2_t p_lo, p_hi;
-        mul64x64_full(h, c_val, p_lo, p_hi);
-        uint64x2_t s_lo = vshlq_n_u64(h, 32);
-        uint64x2_t s_hi = vshrq_n_u64(h, 32);
-        
-        fe_arm64 to_add = { vdupq_n_u64(0) };
-        to_add[0] = vaddq_u64(p_lo, s_lo);
-        uint64x2_t carry0 = vshrq_n_u64(vcltq_u64(to_add[0], p_lo), 63);
-        to_add[1] = vaddq_u64(vaddq_u64(p_hi, s_hi), carry0);
-        
-        add_arm64(acc, acc, to_add);
     }
 
-    r[0] = acc[0]; r[1] = acc[1]; r[2] = acc[2]; r[3] = acc[3];
+    // Fast reduction: 2^256 ≡ 2^32 + 977 (mod P)
+    uint64x2_t acc5[5] = { acc[0], acc[1], acc[2], acc[3], zero };
+    const uint64x2_t k_c = vdupq_n_u64(0x1000003D1ULL);
+
+    for (int i = 0; i < 4; ++i) {
+        uint64x2_t p_lo, p_hi;
+        mul64x64_full(acc[i + 4], k_c, p_lo, p_hi);
+
+        uint64x2_t old_i = acc5[i];
+        acc5[i] = vaddq_u64(old_i, p_lo);
+        uint64x2_t c0 = vcltq_u64(acc5[i], old_i);
+
+        uint64x2_t carry_val = vsubq_u64(p_hi, c0);
+        for (int k = i + 1; k < 5; ++k) {
+            uint64x2_t old_k = acc5[k];
+            acc5[k] = vaddq_u64(old_k, carry_val);
+            uint64x2_t ck = vcltq_u64(acc5[k], old_k);
+            if (vmaxvq_u32(vreinterpretq_u32_u64(ck)) == 0) break;
+            carry_val = vandq_u64(ck, one);
+        }
+    }
+
+    uint64x2_t f_lo, f_hi;
+    mul64x64_full(acc5[4], k_c, f_lo, f_hi);
+    fe_arm64 low4 = { acc5[0], acc5[1], acc5[2], acc5[3] };
+    fe_arm64 fold4 = { f_lo, f_hi, zero, zero };
+    uint64x2_t c_fold = add_arm64_carry(r, low4, fold4);
+    fe_arm64 ov_vec = { vandq_u64(c_fold, k_c), zero, zero, zero };
+    add_arm64(r, r, ov_vec);
+    reduce_canonical_arm64(r);
 }
 
 inline void square_mod_arm64(fe_arm64& r, const fe_arm64& a) {
@@ -182,11 +210,11 @@ inline ProjectivePoint point_add_arm64(const ProjectivePoint& p1, const Projecti
     square_mod_arm64(h2, h);
     mul_mod_arm64(h3, h2, h);
     mul_mod_arm64(u1h2, u1, h2);
-    
+
     fe_arm64 r2, u1h2_2;
     square_mod_arm64(r2, r_val);
     add_mod_arm64(u1h2_2, u1h2, u1h2);
-    
+
     sub_mod_arm64(res.x, r2, h3);
     sub_mod_arm64(res.x, res.x, u1h2_2);
 

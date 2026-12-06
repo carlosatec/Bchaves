@@ -42,107 +42,144 @@ inline void mul64x64_full(__m256i a, __m256i b, __m256i& r_lo, __m256i& r_hi) {
     __m256i hh = _mm256_mul_epu32(a_hi, b_hi);
 
     __m256i mid = _mm256_add_epi64(lh, hl);
+    __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
+    __m256i mid_carry = _mm256_cmpgt_epi64(_mm256_xor_si256(lh, sign_mask), _mm256_xor_si256(mid, sign_mask));
     __m256i mid_lo = _mm256_slli_epi64(mid, 32);
-    __m256i mid_hi = _mm256_srli_epi64(mid, 32);
+    __m256i mid_hi = _mm256_or_si256(_mm256_srli_epi64(mid, 32), _mm256_slli_epi64(_mm256_and_si256(mid_carry, _mm256_set1_epi64x(1)), 32));
 
     r_lo = _mm256_add_epi64(ll, mid_lo);
-    
-    __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
-    __m256i r_lo_s = _mm256_xor_si256(r_lo, sign_mask);
-    __m256i ll_s = _mm256_xor_si256(ll, sign_mask);
-    __m256i carry = _mm256_cmpgt_epi64(ll_s, r_lo_s);
-    
+    __m256i carry = _mm256_cmpgt_epi64(_mm256_xor_si256(ll, sign_mask), _mm256_xor_si256(r_lo, sign_mask));
+
     r_hi = _mm256_add_epi64(hh, mid_hi);
     r_hi = _mm256_sub_epi64(r_hi, carry);
 }
 
-inline void add_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
-    __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
-    __m256i carry = _mm256_setzero_si256();
+inline __m256i add_avx2_carry(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
+    const __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i carry = zero;
     for (int i = 0; i < 4; ++i) {
-        __m256i sum = _mm256_add_epi64(a[i], b[i]);
-        sum = _mm256_sub_epi64(sum, carry);
-        carry = _mm256_cmpgt_epi64(_mm256_xor_si256(a[i], sign_mask), _mm256_xor_si256(sum, sign_mask));
+        __m256i ai = a[i];
+        __m256i s0 = _mm256_add_epi64(ai, b[i]);
+        __m256i sum = _mm256_sub_epi64(s0, carry);
+
+        __m256i c0 = _mm256_cmpgt_epi64(_mm256_xor_si256(ai, sign_mask), _mm256_xor_si256(s0, sign_mask));
+        __m256i c1 = _mm256_and_si256(_mm256_cmpeq_epi64(sum, zero), carry);
+        carry = _mm256_or_si256(c0, c1);
         r[i] = sum;
     }
+    return carry;
+}
+
+inline void add_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
+    (void)add_avx2_carry(r, a, b);
+}
+
+inline __m256i sub_avx2_borrow(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
+    const __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i borrow = zero;
+    for (int i = 0; i < 4; ++i) {
+        __m256i ai = a[i];
+        __m256i bi = b[i];
+        __m256i d0 = _mm256_sub_epi64(ai, bi);
+        __m256i diff = _mm256_add_epi64(d0, borrow);
+
+        __m256i b0 = _mm256_cmpgt_epi64(_mm256_xor_si256(bi, sign_mask), _mm256_xor_si256(ai, sign_mask));
+        __m256i b1 = _mm256_and_si256(_mm256_cmpeq_epi64(d0, zero), borrow);
+        borrow = _mm256_or_si256(b0, b1);
+        r[i] = diff;
+    }
+    return borrow;
 }
 
 inline void sub_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
-    __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
-    __m256i borrow = _mm256_setzero_si256();
+    (void)sub_avx2_borrow(r, a, b);
+}
+
+inline void reduce_canonical_avx2(fe_avx2& r) {
+    const __m256i zero = _mm256_setzero_si256();
+    fe_avx2 c_vec = { _mm256_set1_epi64x(0x1000003D1ULL), zero, zero, zero };
+    fe_avx2 rp;
+    __m256i ge_p = add_avx2_carry(rp, r, c_vec);
     for (int i = 0; i < 4; ++i) {
-        __m256i diff = _mm256_sub_epi64(a[i], b[i]);
-        diff = _mm256_add_epi64(diff, borrow);
-        borrow = _mm256_cmpgt_epi64(_mm256_xor_si256(b[i], sign_mask), _mm256_xor_si256(a[i], sign_mask));
-        r[i] = diff;
+        r[i] = _mm256_or_si256(_mm256_and_si256(ge_p, rp[i]), _mm256_andnot_si256(ge_p, r[i]));
     }
 }
 
 inline void add_mod_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
-    add_avx2(r, a, b);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i c1 = add_avx2_carry(r, a, b);
+    fe_avx2 c_vec = { _mm256_and_si256(c1, _mm256_set1_epi64x(0x1000003D1ULL)), zero, zero, zero };
+    add_avx2(r, r, c_vec);
+    reduce_canonical_avx2(r);
 }
 
 inline void sub_mod_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
-    fe_avx2 p_limbs = {
-        _mm256_set1_epi64x(0xFFFFFFFFFFFFFF43ULL),
-        _mm256_set1_epi64x(0xFFFFFFFFFFFFFFFFULL),
-        _mm256_set1_epi64x(0xFFFFFFFFFFFFFFFFULL),
-        _mm256_set1_epi64x(0xFFFFFFFEFFFFFFFFULL)
-    };
-    fe_avx2 t;
-    add_avx2(t, a, p_limbs);
-    sub_avx2(r, t, b);
+    const __m256i zero = _mm256_setzero_si256();
+    __m256i br = sub_avx2_borrow(r, a, b);
+    fe_avx2 c_vec = { _mm256_and_si256(br, _mm256_set1_epi64x(0x1000003D1ULL)), zero, zero, zero };
+    sub_avx2(r, r, c_vec);
 }
 
 inline void mul_mod_avx2(fe_avx2& r, const fe_avx2& a, const fe_avx2& b) {
+    const __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i one = _mm256_set1_epi64x(1);
+
     __m256i acc[8];
-    for(int i=0; i<8; ++i) acc[i] = _mm256_setzero_si256();
+    for (int i = 0; i < 8; ++i) acc[i] = zero;
 
     for (int i = 0; i < 4; ++i) {
         for (int j = 0; j < 4; ++j) {
             __m256i lo, hi;
             mul64x64_full(a[i], b[j], lo, hi);
-            
-            __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
-            __m256i old_acc = acc[i+j];
-            acc[i+j] = _mm256_add_epi64(acc[i+j], lo);
-            __m256i c = _mm256_cmpgt_epi64(_mm256_xor_si256(old_acc, sign_mask), _mm256_xor_si256(acc[i+j], sign_mask));
-            
-            __m256i hi_plus_carry = _mm256_sub_epi64(hi, c);
-            int k = i + j + 1;
-            while (k < 8) {
+
+            __m256i old_acc = acc[i + j];
+            acc[i + j] = _mm256_add_epi64(old_acc, lo);
+            __m256i c = _mm256_cmpgt_epi64(_mm256_xor_si256(old_acc, sign_mask), _mm256_xor_si256(acc[i + j], sign_mask));
+
+            __m256i carry_val = _mm256_sub_epi64(hi, c);
+            for (int k = i + j + 1; k < 8; ++k) {
                 __m256i old_k = acc[k];
-                acc[k] = _mm256_add_epi64(acc[k], hi_plus_carry);
+                acc[k] = _mm256_add_epi64(old_k, carry_val);
                 __m256i ck = _mm256_cmpgt_epi64(_mm256_xor_si256(old_k, sign_mask), _mm256_xor_si256(acc[k], sign_mask));
                 if (_mm256_testz_si256(ck, ck)) break;
-                hi_plus_carry = _mm256_set1_epi64x(1);
-                k++;
+                carry_val = _mm256_and_si256(ck, one);
             }
         }
     }
-    
-    // Reduction
-    __m256i c_val = _mm256_set1_epi64x(977);
+
+    // Modular Reduction: 2^256 ≡ 2^32 + 977 (mod P)
+    __m256i acc5[5] = { acc[0], acc[1], acc[2], acc[3], zero };
+    const __m256i k_c = _mm256_set1_epi64x(0x1000003D1ULL);
+
     for (int i = 0; i < 4; ++i) {
-        __m256i h = acc[i+4];
         __m256i p_lo, p_hi;
-        mul64x64_full(h, c_val, p_lo, p_hi);
-        __m256i s_lo = _mm256_slli_epi64(h, 32);
-        __m256i s_hi = _mm256_srli_epi64(h, 32);
-        
-        fe_avx2 to_add = { _mm256_setzero_si256() };
-        to_add[0] = _mm256_add_epi64(p_lo, s_lo);
-        __m256i sign_mask = _mm256_set1_epi64x(0x8000000000000000ULL);
-        __m256i c0 = _mm256_cmpgt_epi64(_mm256_xor_si256(p_lo, sign_mask), _mm256_xor_si256(to_add[0], sign_mask));
-        to_add[1] = _mm256_sub_epi64(_mm256_add_epi64(p_hi, s_hi), c0);
-        
-        fe_avx2 current_acc;
-        for(int l=0; l<4; ++l) current_acc[l] = acc[l];
-        add_avx2(current_acc, current_acc, to_add);
-        for(int l=0; l<4; ++l) acc[l] = current_acc[l];
+        mul64x64_full(acc[i + 4], k_c, p_lo, p_hi);
+
+        __m256i old_i = acc5[i];
+        acc5[i] = _mm256_add_epi64(old_i, p_lo);
+        __m256i c0 = _mm256_cmpgt_epi64(_mm256_xor_si256(old_i, sign_mask), _mm256_xor_si256(acc5[i], sign_mask));
+
+        __m256i carry_val = _mm256_sub_epi64(p_hi, c0);
+        for (int k = i + 1; k < 5; ++k) {
+            __m256i old_k = acc5[k];
+            acc5[k] = _mm256_add_epi64(old_k, carry_val);
+            __m256i ck = _mm256_cmpgt_epi64(_mm256_xor_si256(old_k, sign_mask), _mm256_xor_si256(acc5[k], sign_mask));
+            if (_mm256_testz_si256(ck, ck)) break;
+            carry_val = _mm256_and_si256(ck, one);
+        }
     }
 
-    for(int i=0; i<4; ++i) r[i] = acc[i];
+    __m256i f_lo, f_hi;
+    mul64x64_full(acc5[4], k_c, f_lo, f_hi);
+    fe_avx2 low4 = { acc5[0], acc5[1], acc5[2], acc5[3] };
+    fe_avx2 fold4 = { f_lo, f_hi, zero, zero };
+    __m256i c_fold = add_avx2_carry(r, low4, fold4);
+    fe_avx2 ov_vec = { _mm256_and_si256(c_fold, k_c), zero, zero, zero };
+    add_avx2(r, r, ov_vec);
+    reduce_canonical_avx2(r);
 }
 
 inline void square_mod_avx2(fe_avx2& r, const fe_avx2& a) {
@@ -174,11 +211,11 @@ inline ProjectivePoint point_add_avx2(ProjectivePoint p1, ProjectivePoint p2) {
     square_mod_avx2(h2, h);
     mul_mod_avx2(h3, h2, h);
     mul_mod_avx2(u1h2, u1, h2);
-    
+
     fe_avx2 r2, u1h2_2;
     square_mod_avx2(r2, r_val);
     add_mod_avx2(u1h2_2, u1h2, u1h2);
-    
+
     sub_mod_avx2(res.x, r2, h3);
     sub_mod_avx2(res.x, res.x, u1h2_2);
 

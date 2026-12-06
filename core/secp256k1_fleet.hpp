@@ -62,6 +62,11 @@ struct FleetDispatcher {
         } else if (hw.features & bchaves::system::cpu_sse4) {
             active_backend = BackendType::SSE4;
             lanes = 2;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        } else if (hw.features & bchaves::system::cpu_neon) {
+            active_backend = BackendType::ARM64;
+            lanes = 2;
+#endif
         } else {
             active_backend = BackendType::SCALAR;
             lanes = 1;
@@ -78,15 +83,15 @@ inline FleetDispatcher& get_dispatcher() {
 // SSE4 Backend Helpers (Direct Load/Store)
 // ----------------------------------------------------------------------------
 #if defined(__SSE4_1__)
-inline void add_fleet_sse4(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+inline void add_fleet_sse4(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point* const jumps[2]) {
     bchaves::core::secp256k1_sse4::ProjectivePoint p, j;
     for(int i=0; i<4; ++i) {
         p.x[i] = _mm_loadu_si128((const __m128i*)&state.x[i][idx]);
         p.y[i] = _mm_loadu_si128((const __m128i*)&state.y[i][idx]);
         p.z[i] = _mm_loadu_si128((const __m128i*)&state.z[i][idx]);
-        j.x[i] = _mm_set1_epi64x(jump.x.limbs[i]);
-        j.y[i] = _mm_set1_epi64x(jump.y.limbs[i]);
-        j.z[i] = _mm_set1_epi64x(1);
+        j.x[i] = _mm_set_epi64x(jumps[1]->x.limbs[i], jumps[0]->x.limbs[i]);
+        j.y[i] = _mm_set_epi64x(jumps[1]->y.limbs[i], jumps[0]->y.limbs[i]);
+        j.z[i] = _mm_set1_epi64x((i == 0) ? 1 : 0);
     }
     auto res = bchaves::core::secp256k1_sse4::point_add_sse4(p, j);
     for(int i=0; i<4; ++i) {
@@ -95,21 +100,26 @@ inline void add_fleet_sse4(FleetState& state, size_t idx, const bchaves::core::S
         _mm_storeu_si128((__m128i*)&state.z[i][idx], res.z[i]);
     }
 }
+
+inline void add_fleet_sse4(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+    const bchaves::core::Secp256k1Point* const jumps[2] = {&jump, &jump};
+    add_fleet_sse4(state, idx, jumps);
+}
 #endif
 
 // ----------------------------------------------------------------------------
 // AVX2 Backend Helpers (Direct Load/Store)
 // ----------------------------------------------------------------------------
 #if defined(__AVX2__)
-inline void add_fleet_avx2(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+inline void add_fleet_avx2(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point* const jumps[4]) {
     bchaves::core::secp256k1_avx2::ProjectivePoint p, j;
     for(int i=0; i<4; ++i) {
         p.x[i] = _mm256_loadu_si256((const __m256i*)&state.x[i][idx]);
         p.y[i] = _mm256_loadu_si256((const __m256i*)&state.y[i][idx]);
         p.z[i] = _mm256_loadu_si256((const __m256i*)&state.z[i][idx]);
-        j.x[i] = _mm256_set1_epi64x(jump.x.limbs[i]);
-        j.y[i] = _mm256_set1_epi64x(jump.y.limbs[i]);
-        j.z[i] = _mm256_set1_epi64x(1);
+        j.x[i] = _mm256_set_epi64x(jumps[3]->x.limbs[i], jumps[2]->x.limbs[i], jumps[1]->x.limbs[i], jumps[0]->x.limbs[i]);
+        j.y[i] = _mm256_set_epi64x(jumps[3]->y.limbs[i], jumps[2]->y.limbs[i], jumps[1]->y.limbs[i], jumps[0]->y.limbs[i]);
+        j.z[i] = _mm256_set1_epi64x((i == 0) ? 1 : 0);
     }
     auto res = bchaves::core::secp256k1_avx2::point_add_avx2(p, j);
     for(int i=0; i<4; ++i) {
@@ -118,21 +128,28 @@ inline void add_fleet_avx2(FleetState& state, size_t idx, const bchaves::core::S
         _mm256_storeu_si256((__m256i*)&state.z[i][idx], res.z[i]);
     }
 }
+
+inline void add_fleet_avx2(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+    const bchaves::core::Secp256k1Point* const jumps[4] = {&jump, &jump, &jump, &jump};
+    add_fleet_avx2(state, idx, jumps);
+}
 #endif
 
 // ----------------------------------------------------------------------------
 // AVX512 Backend Helpers (Direct Load/Store)
 // ----------------------------------------------------------------------------
 #if defined(__AVX512F__)
-inline void add_fleet_avx512(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+inline void add_fleet_avx512(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point* const jumps[8]) {
     bchaves::core::secp256k1_avx512::ProjectivePoint p, j;
     for(int i=0; i<4; ++i) {
         p.x[i] = _mm512_loadu_si512((const __m512i*)&state.x[i][idx]);
         p.y[i] = _mm512_loadu_si512((const __m512i*)&state.y[i][idx]);
         p.z[i] = _mm512_loadu_si512((const __m512i*)&state.z[i][idx]);
-        j.x[i] = _mm512_set1_epi64(jump.x.limbs[i]);
-        j.y[i] = _mm512_set1_epi64(jump.y.limbs[i]);
-        j.z[i] = _mm512_set1_epi64(1);
+        j.x[i] = _mm512_set_epi64(jumps[7]->x.limbs[i], jumps[6]->x.limbs[i], jumps[5]->x.limbs[i], jumps[4]->x.limbs[i],
+                                  jumps[3]->x.limbs[i], jumps[2]->x.limbs[i], jumps[1]->x.limbs[i], jumps[0]->x.limbs[i]);
+        j.y[i] = _mm512_set_epi64(jumps[7]->y.limbs[i], jumps[6]->y.limbs[i], jumps[5]->y.limbs[i], jumps[4]->y.limbs[i],
+                                  jumps[3]->y.limbs[i], jumps[2]->y.limbs[i], jumps[1]->y.limbs[i], jumps[0]->y.limbs[i]);
+        j.z[i] = _mm512_set1_epi64((i == 0) ? 1 : 0);
     }
     auto res = bchaves::core::secp256k1_avx512::point_add_avx512(p, j);
     for(int i=0; i<4; ++i) {
@@ -141,21 +158,28 @@ inline void add_fleet_avx512(FleetState& state, size_t idx, const bchaves::core:
         _mm512_storeu_si512((__m512i*)&state.z[i][idx], res.z[i]);
     }
 }
+
+inline void add_fleet_avx512(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+    const bchaves::core::Secp256k1Point* const jumps[8] = {&jump, &jump, &jump, &jump, &jump, &jump, &jump, &jump};
+    add_fleet_avx512(state, idx, jumps);
+}
 #endif
 
 // ----------------------------------------------------------------------------
 // ARM64 Backend Helpers (Direct Load/Store)
 // ----------------------------------------------------------------------------
 #if defined(__aarch64__) && defined(__ARM_NEON)
-inline void add_fleet_arm64(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+inline void add_fleet_arm64(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point* const jumps[2]) {
     bchaves::core::secp256k1_arm64::ProjectivePoint p, j;
     for(int i=0; i<4; ++i) {
         p.x[i] = vld1q_u64((const uint64_t*)&state.x[i][idx]);
         p.y[i] = vld1q_u64((const uint64_t*)&state.y[i][idx]);
         p.z[i] = vld1q_u64((const uint64_t*)&state.z[i][idx]);
-        j.x[i] = vmovq_n_u64(jump.x.limbs[i]);
-        j.y[i] = vmovq_n_u64(jump.y.limbs[i]);
-        j.z[i] = vmovq_n_u64(1);
+        uint64_t jx[2] = {jumps[0]->x.limbs[i], jumps[1]->x.limbs[i]};
+        uint64_t jy[2] = {jumps[0]->y.limbs[i], jumps[1]->y.limbs[i]};
+        j.x[i] = vld1q_u64(jx);
+        j.y[i] = vld1q_u64(jy);
+        j.z[i] = vmovq_n_u64((i == 0) ? 1ULL : 0ULL);
     }
     auto res = bchaves::core::secp256k1_arm64::point_add_arm64(p, j);
     for(int i=0; i<4; ++i) {
@@ -163,6 +187,11 @@ inline void add_fleet_arm64(FleetState& state, size_t idx, const bchaves::core::
         vst1q_u64((uint64_t*)&state.y[i][idx], res.y[i]);
         vst1q_u64((uint64_t*)&state.z[i][idx], res.z[i]);
     }
+}
+
+inline void add_fleet_arm64(FleetState& state, size_t idx, const bchaves::core::Secp256k1Point& jump) {
+    const bchaves::core::Secp256k1Point* const jumps[2] = {&jump, &jump};
+    add_fleet_arm64(state, idx, jumps);
 }
 #endif
 
