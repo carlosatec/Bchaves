@@ -531,7 +531,7 @@ static void test_checkpoint_roundtrip() {
     bchaves::system::CheckpointState state;
     state.algorithm = "kangaroo";
     state.threads = 2;
-    state.batch_size = 64;
+    state.batch_size = 8192; // validates batch_size > 1024 from AVX2/AVX-512 auto-tune
     state.progress_primary = 123456;
     state.progress_secondary = 75;
     state.range_start = to_bytes32(BigInt(11));

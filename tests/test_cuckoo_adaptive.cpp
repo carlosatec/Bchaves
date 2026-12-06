@@ -68,10 +68,40 @@ void test_batch_ops() {
     std::cout << "[OK] Busca em lote.\n";
 }
 
+void test_small_sets() {
+    std::cout << "[*] Testando insercao completa em conjuntos pequenos (1..16 itens)...\n";
+    HardwareInfo hw = detect_hardware();
+    for (size_t count = 1; count <= 16; ++count) {
+        AdaptiveCuckooFilter filter(count, hw);
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t item[20];
+            std::memset(item, 0, sizeof(item));
+            item[0] = static_cast<uint8_t>(i + 1);
+            item[19] = static_cast<uint8_t>((i * 37) & 0xFF);
+            if (!filter.insert(item)) {
+                std::cerr << "[FAIL] Falha ao inserir item " << i << " em filtro de tamanho " << count << "\n";
+                exit(1);
+            }
+        }
+        for (size_t i = 0; i < count; ++i) {
+            uint8_t item[20];
+            std::memset(item, 0, sizeof(item));
+            item[0] = static_cast<uint8_t>(i + 1);
+            item[19] = static_cast<uint8_t>((i * 37) & 0xFF);
+            if (!filter.lookup(item)) {
+                std::cerr << "[FAIL] Item " << i << " perdido no filtro de tamanho " << count << "\n";
+                exit(1);
+            }
+        }
+    }
+    std::cout << "[OK] Conjuntos pequenos (1..16 itens) 100% preservados.\n";
+}
+
 int main() {
     std::cout << "=== Bchaves: AdaptiveCuckooFilter Test Suite ===\n";
     test_basic_ops();
     test_batch_ops();
+    test_small_sets();
     std::cout << "\n[SUCCESS] Todos os testes do AdaptiveCuckooFilter passaram!\n";
     return 0;
 }
