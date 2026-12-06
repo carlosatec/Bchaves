@@ -1,16 +1,15 @@
 # Project State
 
-## Last Updated: 2026-05-21
-## Current Phase: Phase 14: Cryptographic Precision & GLV Hardening (Completed)
+## Last Updated: 2026-12-06
+## Current Phase: Phase 15: SIMD Integrity, Critical Engine Bugfixes & Formal Verification (Completed & Validated)
 
 ## Current Status
-- Corrected the `kGLV_Lambda` constant typo in `core/secp256k1.cpp`.
-- Implemented exact 512-bit binary long division and 256x128-bit multiplication helpers inside `core/secp256k1.cpp` to execute Babai rounding without 128-bit overflow.
-- Cleaned up name collisions by removing duplicate `to_lower` declarations/definitions from `core/secp256k1`.
-- Built and validated all unit tests and cryptographic regressions successfully via GNU Make inside WSL.
+- Executed and validated all 4 waves of Phase 15 (`15-01` through `15-04`) in Ubuntu WSL (`g++ 15.2.0`).
+- Fixed additional issues caught during validation: `AdaptiveCuckooFilter::alt_index` avalanche mixing (`core/adaptive_filter.hpp`), per-lane deterministic Kangaroo jumps + adaptive DP mask (`core/secp256k1_fleet.hpp`, `engine/kangaroo.cpp`), and UBSan unaligned `uint32_t` loads in `core/hash.cpp`.
+- `make clean && make -j4 asan && make clean && make -j4 all && make test` passed 100% with 0 ASan/UBSan errors (`crypto_test`: 84/84, `simd_test`: SSE4.1 & AVX2, `cuckoo_test`, `stress_test`, `e2e_test`).
 
 ## Active Blockers
-- None.
+- None (optional `make verify-formal` requires `elan`/`lake` Lean 4 toolchain; AVX-512/ARM64 kernels require matching CPU hardware).
 
 ## Recent Progress
 - Resolved build toolchain block in WSL (Debian g++ 14.2.0 and GNU Make 4.4.1 available).

@@ -21,7 +21,7 @@ Bchaves follows a **four-layer architecture** designed for performance and modul
 ┌─────────────────────────────────────────────────────────────┐
 │                      Engine Layer (engine/)                 │
 │   ┌─────────────┐  ┌─────────────┐  ┌─────────────────┐     │
-│   │  app.cpp    │  │ address.cpp │  │   matcher.cpp  │     │
+│   │  app.cpp    │  │ address.cpp │  │  bsgs/kangaroo  │     │
 │   └─────────────┘  └─────────────┘  └─────────────────┘     │
 └─────────────────────────────────────────────────────────────┘
                               │
@@ -48,15 +48,16 @@ Bchaves follows a **four-layer architecture** designed for performance and modul
 
 The core layer provides low-level cryptographic primitives with no external dependencies.
 
-### Secp256k1 Elliptic Curve
+### Secp256k1 Elliptic Curve & SIMD Fleet
 
-Located in `core/secp256k1.cpp` and `core/secp256k1.hpp`:
+Located in `core/secp256k1.cpp`, `core/secp256k1.hpp`, `core/secp256k1_fleet.hpp`, `core/secp256k1_reduce.hpp`, and `core/secp256k1-{sse4,avx2,avx512,arm64}.hpp`:
 
 - **BigInt**: 256-bit unsigned integer implementation using 4x64-bit limbs.
-- **Point Operations**: Jacobian coordinates for efficient point addition and doubling.
-- **GLV Endomorphism**: Implements the Gallant-Vanstone-Zyazin algorithm to split scalars into $k_1$ and $k_2$ components, achieving ~2x speedup in scalar multiplication.
+- **Point Operations**: Jacobian coordinates for efficient point addition and doubling, plus Montgomery batch inversion (`batch_mod_inv_k1`).
+- **SIMD Fleet Kernels**: Vectorized 2-lane (`SSE4.1`, `ARM64 NEON`), 4-lane (`AVX2`), and 8-lane (`AVX-512`) Jacobian addition using exact Crandall modular reduction ($2^{256} \equiv 2^{32} + 977 \pmod p$) and branchless 64-bit carry/borrow propagation.
+- **GLV Endomorphism**: Implements the Gallant-Vanstone-Zyazin algorithm with exact 512-bit Babai rounding to split scalars into $k_1$ and $k_2$ components, achieving ~2x speedup in scalar multiplication.
 - **Backend Selection**: Runtime selection between:
-  - `auto`: Uses AVX2/ARM Crypto extensions when available
+  - `auto`: Uses SIMD / hardware extensions when available
   - `portable`: Plain C++ implementation
 
 ### Hash Functions
@@ -69,7 +70,8 @@ Located in `core/hash.cpp` and `core/hash.hpp`:
   - `core/sha256-avx2.cpp`: AVX2 (256-bit) optimized.
   - `core/sha256-arm64.cpp`: **ARMv8 Crypto Extensions** hardware acceleration (using `vsha256hq_u32`).
 - **RIPEMD-160**:
-  - `core/ripemd160-neon.cpp`: **NEON Batch 4x** implementation for ARM64, processing 4 hashes in parallel.
+  - `core/ripemd160-sse4.cpp`, `core/ripemd160-avx2.cpp`, `core/ripemd160-neon.cpp`: Multi-lane vectorized RIPEMD-160 kernels (`ripemd160_batch8` and NEON 4x).
+- **SIMD Serialization**: `core/simd_hashing.hpp` provides vectorized big-endian byte-swap helpers (`store_bigint_be32`).
 - **Address Derivation**: P2PKH address generation from public keys with multi-arch dispatch.
 
 ### Adaptive Cuckoo Filter
@@ -96,21 +98,27 @@ The engine layer orchestrates search algorithms and target matching.
 
 | Module | Algorithm | Use Case |
 |--------|-----------|----------|
-| `address` | Hybrid partitioned explorer | Bitcoin Puzzle searches (bit-range) |
-| `kangaroo` | Pollard's Kangaroo | Discrete logarithm in large ranges |
+| `address` | Sequential & Hybrid LCG partitioned explorer | Bitcoin Puzzle searches (bit-range) |
+| `kangaroo` | Pollard's Kangaroo (SoA Fleet + Disk Shards) | Discrete logarithm in large ranges |
 | `bsgs` | Baby-Step Giant-Step | Memory-optimized range searches |
 
-### Address Matcher (`engine/app.cpp`)
+### Kangaroo Fleet & Trap Persistence (`engine/kangaroo.cpp`)
 
-- **Target Loading**: Parses `targets.txt` and populates the Cuckoo filter.
+- **Deterministic Per-Lane Jumps**: Each kangaroo lane in the SoA fleet selects its own jump point (`x % 64`), maintaining 100% valid Markov walks across `AVX-512`, `AVX2`, `SSE4.1`, and `ARM64` lanes.
+- **Range-Adaptive Scaling**: Jump table exponents and Distinguished Point bit masks automatically scale to the target range width.
+- **RAM + Disk Collision Lookup**: Distinguished points are buffered in thread-local queues, filtered via `AdaptiveCuckooFilter`, stored in 64 sharded `TrapTable`s (`core/hash_table.hpp`), and merged atomically (`.tmp` + rename) to sorted shard files on disk (`lookup_trap_on_disk` with `mmap` on Linux and `ifstream` fallback elsewhere).
+
+### Engine Orchestration (`engine/app.cpp`)
+
+- **Target Loading**: Parses `targets.txt` and populates the Cuckoo filter (`system/targets.cpp`).
 - **Result Reporting**: Writes found keys to `found.txt` with full context.
-- **Backend Configuration**: Selects Secp256k1 arithmetic and SHA-256 hash backend based on CPU features.
+- **Backend Configuration**: Selects Secp256k1 arithmetic and hash backend based on CPU features.
 
-### Checkpoint System
+### Checkpoint System (`system/checkpoint.cpp`)
 
-- **Atomic Saves**: Progress saved to `.ckp` files after each batch.
-- **Auto-Resume**: Detects existing checkpoints and resumes seamlessly.
-- **Corruption Protection**: v6 checkpoint format with parameter validation.
+- **Atomic Saves**: Progress serialized and written to `<file>.tmp`, flushed, and atomically renamed to `.ckp`.
+- **Auto-Resume**: Detects existing checkpoints, validates parameters (including `batch_size` up to `1048576`), and resumes seamlessly (with low-water chunk tracking in Hybrid mode).
+- **Corruption Protection**: v6 checkpoint format with CRC32 checksum and strict bounds checking.
 
 ---
 
@@ -209,11 +217,25 @@ The project uses a **Makefile-based build system** with modular compilation:
 - **Target Compilation**: Each search module (`address`, `bsgs`, `kangaroo`) compiles against shared `core/` and `engine/` sources.
 - **Cross-Platform**: Supports x86_64 (SSE2, AVX, AVX2, AVX512) and ARM64 (Apple Silicon, AWS Graviton).
 - **Build Targets**:
-  - `make all` - Build all engines
+  - `make all` - Build all engines (`address`, `bsgs`, `kangaroo`)
   - `make address` - Build address engine only
   - `make bsgs` - Build BSGS engine only
   - `make kangaroo` - Build Kangaroo engine only
-  - `make test` - Build and run cryptographic tests
+  - `make test` - Build and run all 5 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`)
+  - `make debug` - Build engines with `-g -O0 -DDEBUG`
+  - `make asan` - Build and run all 5 test suites under AddressSanitizer + UndefinedBehaviorSanitizer
+  - `make verify-formal` - Run optional offline Lean 4 formal proofs in `formal/` (zero runtime overhead)
+
+---
+
+## 📐 Offline Formal Verification (`formal/`)
+
+The optional `formal/` directory contains standalone **Lean 4** proofs (`Constants.lean`, `FieldReduction.lean`, `GLV.lean`, `CarryModel.lean`) certifying:
+- Secp256k1 Crandall identity $2^{256} \equiv 2^{32} + 977 \pmod p$ and limb-shifted reduction ($2^{256+64i}$).
+- GLV eigenvalue relations ($\lambda^2 + \lambda + 1 \equiv 0 \pmod n$, $\beta^3 \equiv 1 \pmod p$), lattice determinant $= n$, and decomposition congruence.
+- Exact 64-bit unsigned carry-out and borrow-out conditions used by the SIMD field kernels.
+
+Nothing in `formal/` is linked into the C++ executables, preserving **0% runtime overhead**.
 
 ---
 

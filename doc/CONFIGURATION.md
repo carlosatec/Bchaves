@@ -38,7 +38,8 @@ These parameters are applicable across all search modules (`address`, `bsgs`, `k
 
 | Flag | Description |
 |------|-------------|
-| `--secp256k1-backend <auto\|portable>` | `auto`: use optimized kernel (AVX2/ARM Crypto). `portable`: force plain C++ implementation. |
+| `--secp256k1-backend <auto\|portable\|external>` | `auto`: use optimized kernel. `portable`: force plain C++ implementation. |
+| `--max-ram <MB>` | Caps effective RAM budget (in MB) used for tables and Cuckoo filters (especially in `kangaroo`). |
 | `--no-endo` | Disable GLV endomorphism optimization (Address mode). Useful for debugging. |
 | `--list-hardware` | Display detected CPU features (vendor, cores, cache, ISA level, NUMA) and exit. |
 | `-h`, `--help` | Display help message and exit. |
@@ -167,12 +168,15 @@ These flags are set at compile time via Makefile, not runtime:
 
 ### Build Commands
 ```bash
-make all          # Build all engines
-make address      # Build address engine only
-make bsgs         # Build BSGS engine only
-make kangaroo     # Build Kangaroo engine only
-make test         # Build and run cryptographic integrity tests
-make clean        # Clean build artifacts
+make all            # Build all engines (-O3 -flto)
+make address        # Build address engine only
+make bsgs           # Build BSGS engine only
+make kangaroo       # Build Kangaroo engine only
+make test           # Build and run all 5 test suites
+make debug          # Build engines with -g -O0 -DDEBUG
+make asan           # Build and run all 5 test suites with ASan + UBSan
+make verify-formal  # Run optional Lean 4 formal proofs in formal/
+make clean          # Clean build artifacts
 ```
 
 ---

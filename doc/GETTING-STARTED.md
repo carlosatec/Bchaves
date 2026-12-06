@@ -8,7 +8,7 @@ Welcome to **Bchaves**, the high-performance Bitcoin key search engine. This gui
 ### 1. Requirements
 - **Compiler**: `g++` (C++17 support) or `clang`.
 - **Build System**: `make`.
-- **OS**: Windows (via MinGW/MSYS2) or Linux.
+- **OS**: Linux or Windows via **WSL2** (Ubuntu/Debian with `build-essential`) / MinGW-MSYS2.
 - **Hardware**: x86_64 or ARM64 (Apple Silicon, Raspberry Pi 4/5, Oracle Cloud).
 
 ### 2. Compilation
@@ -20,10 +20,10 @@ make all
 ```
 
 ### 3. Verification
-Verify the cryptographic kernel integrity:
+Verify cryptographic integrity, SIMD kernels, filters, signals, and end-to-end searches:
 ```bash
 make test
-./build/crypto_test
+make asan
 ```
 
 ## 🔍 Detect Your Hardware
@@ -74,7 +74,7 @@ While the search is running, you will see a status line:
 
 ## 💾 Saving and Resuming
 
-Bchaves automatically saves progress in a `.ckp` file (e.g., `address_hybrid_65.ckp`). 
+Bchaves automatically saves progress atomically in a `.ckp` file (e.g., `address-hybrid_bit65.ckp`).
 - **To Stop**: Press `Ctrl+C`. The engine will save the final state.
 - **To Resume**: Simply run the exact same command again. The engine will detect the checkpoint and resume from where it left off.
 
@@ -90,6 +90,7 @@ Bchaves automatically saves progress in a `.ckp` file (e.g., `address_hybrid_65.
 | `-A <profile>` | Auto-tune: `safe`, `balanced`, or `max` |
 | `--list-hardware` | Display CPU capabilities and exit |
 | `--benchmark` | Run without checkpoint/found.txt logging |
+| `--max-ram <MB>` | Limit RAM budget (in MB) for trap tables and filters |
 | `--secp256k1-backend <b>` | Backend: `auto`, `portable`, or `external` |
 | `--no-endo` | Disable GLV endomorphism optimization |
 

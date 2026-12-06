@@ -8,11 +8,13 @@
 ## Key Features
 
 - **Hybrid-Endo Fusion Engine**: Native GLV endomorphism integration, tripling real throughput by processing 3 related keys per operation.
-- **Adaptive Cuckoo Filter**: High-performance target matching with hardware-adaptive SIMD kernels (AVX-512, AVX2, SSE4.2, NEON).
+- **Per-Lane SIMD Secp256k1 Fleet**: Vectorized Jacobian arithmetic (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64 NEON`) with deterministic per-lane jump selection, range-adaptive jump tables, and Montgomery batch inversion.
+- **Adaptive Cuckoo Filter**: High-performance target matching with hardware-adaptive SIMD kernels (AVX-512, AVX2, SSE4.2, NEON), HugePages support, and software-pipelined prefetching.
 - **ISA-Aware SIMD Acceleration**: Per-ISA optimized kernels for SHA-256 and RIPEMD-160 with automatic dispatching.
-- **Optimized Field Arithmetic**: Multiplication and square kernels (`mod_mul_k1`, `mod_square_k1`) specifically tuned for the Secp256k1 prime.
-- **Hardware Detection**: Comprehensive CPU detection including cache sizes, NUMA topology, and advanced ISA features.
-- **Atomic Checkpoints**: Robust parameter validation (v6) to prevent progress corruption and ensure reliable resumption.
+- **Optimized Field Arithmetic**: Exact Crandall reduction ($2^{256} \equiv 2^{32} + 977 \pmod p$) and tuned multiplication/square kernels (`mod_mul_k1`, `mod_square_k1`) for Secp256k1.
+- **Hardware Detection**: Comprehensive CPU detection including cache sizes, NUMA topology, HugePages allocation, and advanced ISA features.
+- **Atomic Checkpoints & Trap Persistence**: v6 checkpoints with CRC32 integrity and atomic `.tmp` + rename writes, plus binary-searched disk trap shards in Kangaroo mode.
+- **Offline Formal Verification (`formal/`)**: Optional Lean 4 proofs for Secp256k1 Crandall reduction, GLV lattice identities, and 64-bit carry/borrow propagation (zero runtime overhead).
 - **Multi-Architecture Support**: Full compatibility with x86_64 and ARM64 (Apple Silicon, Graviton) architectures.
 
 ---
@@ -27,8 +29,14 @@ cd Bchaves
 # Build all search engines (address, bsgs, kangaroo)
 make all
 
-# Run cryptographic integrity validation
-make test && ./build/crypto_test
+# Run full validation suite (crypto_test, simd_test, cuckoo_test, stress_test, e2e_test)
+make test
+
+# Run test suite under AddressSanitizer + UndefinedBehaviorSanitizer
+make asan
+
+# Optional: check Lean 4 formal proofs in formal/ (requires elan/lake)
+make verify-formal
 ```
 
 ---

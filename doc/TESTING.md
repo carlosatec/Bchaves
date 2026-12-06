@@ -10,16 +10,21 @@ The core of the engine is tested against known constants and edge cases for the 
 ### Running the Test Suite
 ```bash
 make test
-./build/crypto_test
+make asan
 ```
 
-### Coverage
-The `crypto_test` suite covers:
-1. **Field Arithmetic**: Addition, subtraction, multiplication, and modular inversion in the Secp256k1 field.
-2. **Point Operations**: Affine and Jacobian point addition, doubling, and scalar multiplication.
-3. **GLV Decomposition**: Verification that scalars are correctly split into $k_1, k_2$ components for faster multiplication.
-4. **Hashing**: SHA-256 and RIPEMD-160 validation against official test vectors.
-5. **Address Generation**: P2PKH address derivation from public keys (compressed and uncompressed).
+### Test Suites & Coverage
+1. **`crypto_test` (`tests/crypto_test.cpp`)**:
+   - **Field & Curve Arithmetic**: Addition, subtraction, multiplication, modular inversion, Jacobian operations, and GLV decomposition ($k_1, k_2$).
+   - **Hashing & Formats**: SHA-256, RIPEMD-160, HASH160, Base58/WIF, P2PKH compressed/uncompressed derivation, CLI contracts, and v6 checkpoint round-trips (including `batch_size > 1024`).
+2. **`simd_test` (`tests/simd_test.cpp`)**:
+   - **Differential SIMD Validation**: Bit-for-bit verification of compiled `SSE4.1`, `AVX2`, `AVX-512`, `ARM64 NEON`, and `secp256k1_fleet` kernels against the scalar implementation on boundary values and random points.
+3. **`cuckoo_test` (`tests/test_cuckoo_adaptive.cpp`)**:
+   - Single and SIMD batch lookups plus 100% insertion/lookup recall on small target sets (`1..16` items).
+4. **`stress_test` (`tests/stress_test.cpp`)**:
+   - Multi-threaded `SIGINT` stress testing without deadlocks.
+5. **`e2e_test` (`tests/e2e_test.cpp`)**:
+   - Deterministic end-to-end puzzle verification across `address` (`sequential` + `hybrid` uncompressed odd-Y with GLV), `bsgs`, and `kangaroo`.
 
 ## 📊 Benchmarking
 
@@ -64,9 +69,10 @@ Test on different architectures to verify ISA-aware optimizations:
 - **x86_64**: Intel Xeon, AMD Ryzen (test AVX2, AVX512 paths)
 - **ARM64**: Apple M1/M2/M3, Raspberry Pi 5, Oracle Ampere (test NEON paths)
 
-## 🔍 Continuous Improvement
+## 🔍 Sanitizers & Offline Formal Verification
 
-We are working towards integrating standard frameworks like **GTest** for more granular unit testing and **AddressSanitizer** for memory safety verification in the high-level engine logic.
+- **AddressSanitizer + UndefinedBehaviorSanitizer (`make asan`)**: Runs all 5 test suites with `-fsanitize=address,undefined` and native ISA flags (`$(ARCH_FLAGS)`) to catch memory leaks, buffer/stack overflows, and alignment/UB issues.
+- **Offline Formal Verification (`make verify-formal`)**: Optional Lean 4 check in `formal/` verifying the Secp256k1 Crandall reduction, GLV constants/lattice, and 64-bit carry/borrow conditions with zero runtime overhead.
 
 ---
 

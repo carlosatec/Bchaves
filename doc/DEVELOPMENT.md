@@ -11,7 +11,10 @@ The `Makefile` supports several targets:
 - `make address`: Builds only the address search engine.
 - `make bsgs`: Builds only the BSGS engine.
 - `make kangaroo`: Builds only the Kangaroo engine.
-- `make test`: Builds the cryptographic test suite.
+- `make test`: Builds and runs all 5 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`).
+- `make debug`: Builds engines with `-g -O0 -DDEBUG`.
+- `make asan`: Builds and runs all 5 test suites with `-fsanitize=address,undefined`.
+- `make verify-formal`: Runs offline Lean 4 proofs in `formal/` via `lake build` (optional).
 - `make clean`: Removes the `build/` directory.
 
 ### Environment Variables
@@ -36,29 +39,31 @@ ARCH=sse2 make all
 Bchaves is organized into four main layers:
 
 1. **`core/`**: Low-level primitives.
-   - `secp256k1`: ECC arithmetic.
-   - `hash`: SHA256 implementations with ISA-specific optimizations (sha256-sse4.cpp, avx, avx2, avx512).
-   - `cuckoo`: Probability filters.
-2. **`engine/`**: High-level search algorithms.
-   - Orchestrates threads, batching, and target matching.
+   - `secp256k1` & `secp256k1_fleet`: Scalar + vectorized (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`) ECC arithmetic.
+   - `hash` & `ripemd160`: SHA-256 and RIPEMD-160 implementations with ISA-specific optimizations (`sse4`, `avx`, `avx2`, `avx512`, `arm64`/`neon`).
+   - `adaptive_filter`, `cuckoo`, `flat_map`, `hash_table`: Probability filters and open-addressing hash tables.
+2. **`engine/`**: High-level search algorithms (`address.cpp`, `bsgs.cpp`, `kangaroo.cpp`, `app.cpp`).
+   - Orchestrates threads, batching, trap persistence, and target matching.
 3. **`system/`**: Platform-specific utilities.
-   - Hardware detection (Phase 6 enhanced), CLI parsing, and I/O.
-4. **`modulos/`**: Search module entry points (address, bsgs, kangaroo).
+   - Hardware detection (`hardware.cpp`), CLI parsing (`cli.cpp`), atomic checkpoints (`checkpoint.cpp`), targets, and I/O.
+4. **`modulos/`**: Search module entry points (`address`, `bsgs`, `kangaroo`).
+5. **`formal/`**: Optional offline Lean 4 mathematical proofs (`Constants.lean`, `FieldReduction.lean`, `GLV.lean`, `CarryModel.lean`).
 
 ## 🧪 Testing
 
-We use a custom test runner for cryptographic verification. It is essential to run this after any changes to the `core/` directory.
+We run five specialized test suites plus ASan/UBSan verification after changes to `core/`, `engine/`, or `system/`:
 
 ```bash
 make test
-./build/crypto_test
+make asan
 ```
 
 ### Adding New Tests
-Add new test cases to `tests/crypto_test.cpp`. Focus on:
-- Boundary conditions for modular reduction.
-- Point addition and doubling consistency.
-- Correctness of GLV decomposition.
+- **`tests/crypto_test.cpp`**: Scalar field arithmetic, GLV decomposition, hashing, Bitcoin formats, CLI, and checkpoints.
+- **`tests/simd_test.cpp`**: Bit-for-bit differential verification of compiled SIMD kernels (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`, `Fleet`) against scalar reference.
+- **`tests/test_cuckoo_adaptive.cpp`**: `AdaptiveCuckooFilter` insertion, batch lookup, and small-set recall.
+- **`tests/stress_test.cpp`**: Concurrent `SIGINT` signal-handling safety.
+- **`tests/e2e_test.cpp`**: Deterministic end-to-end puzzle searches (`address`, `bsgs`, `kangaroo`).
 
 ## 🚀 Performance Profiling
 
