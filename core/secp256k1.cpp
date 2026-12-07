@@ -632,12 +632,34 @@ bool is_point_on_curve(const BigInt& x, const BigInt& y) {
     return lhs == rhs;
 }
 
+static BigInt mod_inv_k1_chain(const BigInt& a) {
+    auto sq_mul = [](const BigInt& base, int squarings, const BigInt& mul_val) {
+        BigInt r = base;
+        for (int i = 0; i < squarings; ++i) r = mod_square_k1(r);
+        return mod_mul_k1(r, mul_val);
+    };
+    const BigInt x2 = sq_mul(a, 1, a);
+    const BigInt x3 = sq_mul(x2, 1, a);
+    const BigInt x6 = sq_mul(x3, 3, x3);
+    const BigInt x9 = sq_mul(x6, 3, x3);
+    const BigInt x11 = sq_mul(x9, 2, x2);
+    const BigInt x22 = sq_mul(x11, 11, x11);
+    const BigInt x44 = sq_mul(x22, 22, x22);
+    const BigInt x88 = sq_mul(x44, 44, x44);
+    const BigInt x176 = sq_mul(x88, 88, x88);
+    const BigInt x220 = sq_mul(x176, 44, x44);
+    const BigInt x223 = sq_mul(x220, 3, x3);
+    BigInt t = sq_mul(x223, 23, x22);
+    t = sq_mul(t, 5, a);
+    t = sq_mul(t, 3, x2);
+    return sq_mul(t, 2, a);
+}
+
 // Modular Inversion using Extended Euclidean Algorithm
 BigInt mod_inv(const BigInt& a, const BigInt& p) {
     if (a.is_zero()) return BigInt(0);
     if (p == kFieldPrime) {
-        static const BigInt p_minus_2 = parse_hex("FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFC2D");
-        return mod_pow_k1(a, p_minus_2);
+        return mod_inv_k1_chain(a);
     }
 
     BigInt exponent = p - BigInt(2);
@@ -669,13 +691,21 @@ Secp256k1Point from_jacobian(const PointJacobian& p) {
 
 PointJacobian double_point(const PointJacobian& p) {
     if (p.z.is_zero()) return p;
-    BigInt y2 = mod_square_k1(p.y);
-    BigInt s = mod_mul_k1(BigInt(4), mod_mul_k1(p.x, y2));
-    BigInt m = mod_mul_k1(BigInt(3), mod_square_k1(p.x));
-    BigInt x_res = mod_sub(mod_square_k1(m), mod_mul_k1(BigInt(2), s), kFieldPrime);
-    BigInt y_res = mod_sub(mod_mul_k1(m, mod_sub(s, x_res, kFieldPrime)), 
-                           mod_mul_k1(BigInt(8), mod_square_k1(y2)), kFieldPrime);
-    BigInt z_res = mod_mul_k1(BigInt(2), mod_mul_k1(p.y, p.z));
+    const BigInt x2 = mod_square_k1(p.x);
+    const BigInt m = mod_add(x2, mod_add(x2, x2, kFieldPrime), kFieldPrime);
+    const BigInt y2 = mod_square_k1(p.y);
+    const BigInt xy2 = mod_mul_k1(p.x, y2);
+    const BigInt xy2_2 = mod_add(xy2, xy2, kFieldPrime);
+    const BigInt s = mod_add(xy2_2, xy2_2, kFieldPrime);
+    const BigInt s2 = mod_add(s, s, kFieldPrime);
+    const BigInt x_res = mod_sub(mod_square_k1(m), s2, kFieldPrime);
+    const BigInt y4 = mod_square_k1(y2);
+    const BigInt y4_2 = mod_add(y4, y4, kFieldPrime);
+    const BigInt y4_4 = mod_add(y4_2, y4_2, kFieldPrime);
+    const BigInt y4_8 = mod_add(y4_4, y4_4, kFieldPrime);
+    const BigInt y_res = mod_sub(mod_mul_k1(m, mod_sub(s, x_res, kFieldPrime)), y4_8, kFieldPrime);
+    const BigInt yz = mod_mul_k1(p.y, p.z);
+    const BigInt z_res = mod_add(yz, yz, kFieldPrime);
     return {x_res, y_res, z_res};
 }
 
@@ -694,15 +724,15 @@ PointJacobian add_points(const PointJacobian& p1, const PointJacobian& p2) {
     BigInt h2 = mod_square_k1(h);
     BigInt h3 = mod_mul_k1(h, h2);
     BigInt v = mod_mul_k1(u1, h2);
-    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_mul_k1(BigInt(2), v), kFieldPrime);
+    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_add(v, v, kFieldPrime), kFieldPrime);
     BigInt y_res = mod_sub(mod_mul_k1(r, mod_sub(v, x_res, kFieldPrime)), mod_mul_k1(s1, h3), kFieldPrime);
     BigInt z_res = mod_mul_k1(mod_mul_k1(p1.z, p2.z), h);
     return {x_res, y_res, z_res};
 }
 
 PointJacobian add_points_mixed(const PointJacobian& p1, const Secp256k1Point& p2) {
-    if (p1.z.is_zero()) return to_jacobian(p2.x, p2.y);
     if (p2.infinity) return p1;
+    if (p1.z.is_zero()) return to_jacobian(p2.x, p2.y);
     BigInt z1_2 = mod_square_k1(p1.z);
     BigInt u2 = mod_mul_k1(p2.x, z1_2);
     BigInt s2 = mod_mul_k1(p2.y, mod_mul_k1(p1.z, z1_2));
@@ -712,7 +742,7 @@ PointJacobian add_points_mixed(const PointJacobian& p1, const Secp256k1Point& p2
     BigInt h2 = mod_square_k1(h);
     BigInt h3 = mod_mul_k1(h, h2);
     BigInt v = mod_mul_k1(p1.x, h2);
-    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_mul_k1(BigInt(2), v), kFieldPrime);
+    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_add(v, v, kFieldPrime), kFieldPrime);
     BigInt y_res = mod_sub(mod_mul_k1(r, mod_sub(v, x_res, kFieldPrime)), mod_mul_k1(p1.y, h3), kFieldPrime);
     BigInt z_res = mod_mul_k1(p1.z, h);
     return {x_res, y_res, z_res};
@@ -721,11 +751,11 @@ PointJacobian add_points_mixed(const PointJacobian& p1, const Secp256k1Point& p2
 void batch_normalize(PointJacobian* points, Secp256k1Point* outputs, std::size_t count) {
     if (count == 0) return;
     constexpr std::size_t MAX_STACK = 4096;
-    alignas(32) std::uint64_t prod_storage[MAX_STACK * 4];
+    alignas(32) BigInt prod_storage[MAX_STACK];
     std::vector<BigInt> dynamic_prods;
     BigInt* prods = nullptr;
     if (count <= MAX_STACK) {
-        prods = reinterpret_cast<BigInt*>(prod_storage);
+        prods = prod_storage;
     } else {
         dynamic_prods.resize(count);
         prods = dynamic_prods.data();
@@ -803,38 +833,47 @@ const Secp256k1BackendInfo& secp256k1_backend_info() {
 
 Secp256k1Point secp256k1_multiply(const BigInt& scalar) {
     if (scalar.is_zero()) return {};
-    
-    // Windowed Scalar Multiplication (4-bit window)
-    // Reduz o número de adições de ~128 (média) para ~64.
+
+    // Windowed Scalar Multiplication (4-bit window with pre-normalized affine base points)
     static std::once_flag precomputed_once;
-    static PointJacobian window[16];
+    static Secp256k1Point window_aff[16];
     std::call_once(precomputed_once, []() {
-        window[0] = {0, 0, 0}; // Unused
-        window[1] = to_jacobian(kGeneratorX, kGeneratorY);
+        PointJacobian window_jac[16];
+        window_jac[0] = {0, 0, 0};
+        window_jac[1] = to_jacobian(kGeneratorX, kGeneratorY);
+        window_aff[0] = {};
+        window_aff[1] = {kGeneratorX, kGeneratorY, false};
         for (int i = 2; i < 16; ++i) {
-            if (i % 2 == 0) window[i] = double_point(window[i/2]);
-            else window[i] = add_points(window[i-1], window[1]);
+            if (i % 2 == 0) window_jac[i] = double_point(window_jac[i / 2]);
+            else window_jac[i] = add_points_mixed(window_jac[i - 1], window_aff[1]);
+            window_aff[i] = from_jacobian(window_jac[i]);
         }
     });
 
     PointJacobian res = {0, 0, 0};
+    bool started = false;
     for (int i = 252; i >= 0; i -= 4) {
-        res = double_point(res);
-        res = double_point(res);
-        res = double_point(res);
-        res = double_point(res);
-        
-        uint32_t chunk = 0;
-        for (int j = 0; j < 4; ++j) {
-            if (scalar.bit(i + j)) chunk |= (1u << j);
+        if (started) {
+            res = double_point(res);
+            res = double_point(res);
+            res = double_point(res);
+            res = double_point(res);
         }
-        if (chunk > 0) res = add_points(res, window[chunk]);
-    }
-    return from_jacobian(res);
-}
 
-std::vector<std::uint8_t> serialize_pubkey(const Secp256k1Point& point, bool compressed);
-Secp256k1Point deserialize_pubkey(const std::vector<std::uint8_t>& data);
+        const uint32_t limb_idx = static_cast<uint32_t>(i) >> 6;
+        const uint32_t bit_shift = static_cast<uint32_t>(i) & 63u;
+        const uint32_t chunk = static_cast<uint32_t>((scalar.limbs[limb_idx] >> bit_shift) & 0xFu);
+        if (chunk > 0) {
+            if (!started) {
+                res = to_jacobian(window_aff[chunk].x, window_aff[chunk].y);
+                started = true;
+            } else {
+                res = add_points_mixed(res, window_aff[chunk]);
+            }
+        }
+    }
+    return started ? from_jacobian(res) : Secp256k1Point{};
+}
 
 std::size_t serialize_pubkey(const Secp256k1Point& point, bool compressed, std::uint8_t* out) {
     if (point.infinity) return 0;
@@ -853,15 +892,13 @@ std::size_t serialize_pubkey(const Secp256k1Point& point, bool compressed, std::
 // Removido - movido para o namespace público acima
 
 Secp256k1Point deserialize_pubkey(const std::uint8_t* data, std::size_t length) {
-    if (length == 0) return {};
+    if (!data || length == 0) return {};
     if (data[0] == 0x04 && length == 65) {
         Secp256k1Point p;
         p.infinity = false;
-        std::vector<uint8_t> x_v(data + 1, data + 33);
-        std::vector<uint8_t> y_v(data + 33, data + 65);
-        if (!parse_big_int("0x" + bchaves::core::to_hex(x_v), p.x) ||
-            !parse_big_int("0x" + bchaves::core::to_hex(y_v), p.y) ||
-            !is_point_on_curve(p.x, p.y)) {
+        p.x = bytes32_to_bigint(data + 1);
+        p.y = bytes32_to_bigint(data + 33);
+        if (p.x >= kFieldPrime || p.y >= kFieldPrime || !is_point_on_curve(p.x, p.y)) {
             return {};
         }
         return p;
@@ -869,14 +906,14 @@ Secp256k1Point deserialize_pubkey(const std::uint8_t* data, std::size_t length) 
     if ((data[0] == 0x02 || data[0] == 0x03) && length == 33) {
         Secp256k1Point p;
         p.infinity = false;
-        std::vector<uint8_t> x_v(data + 1, data + 33);
-        if (!parse_big_int("0x" + bchaves::core::to_hex(x_v), p.x) || p.x >= kFieldPrime) {
+        p.x = bytes32_to_bigint(data + 1);
+        if (p.x >= kFieldPrime) {
             return {};
         }
 
         const BigInt x3 = mod_mul_k1(mod_square_k1(p.x), p.x);
         const BigInt rhs = mod_add(x3, BigInt(7), kFieldPrime);
-        const BigInt sqrt_exp = parse_hex("3fffffffffffffffffffffffffffffffffffffffffffffffffffffffbfffff0c");
+        static const BigInt sqrt_exp = parse_hex("3fffffffffffffffffffffffffffffffffffffffffffffffffffffffbfffff0c");
         BigInt y = mod_pow_k1(rhs, sqrt_exp);
         if (mod_square_k1(y) != rhs) {
             return {};
@@ -894,7 +931,7 @@ Secp256k1Point deserialize_pubkey(const std::uint8_t* data, std::size_t length) 
 
 Secp256k1Point phi(const Secp256k1Point& p) {
     if (p.infinity) return p;
-    return {mod_mul(p.x, kGLV_Beta, kFieldPrime), p.y, false};
+    return {mod_mul_k1(p.x, kGLV_Beta), p.y, false};
 }
 
 Secp256k1Point multi_multiply_128(const Secp256k1Point& p1, const BigInt& s1, const Secp256k1Point& p2, const BigInt& s2) {
@@ -1027,7 +1064,13 @@ Secp256k1Point secp256k1_multiply_glv(const BigInt& scalar) {
     bool k1_neg, k2_neg;
     decompose_glv(scalar, k1, k2, k1_neg, k2_neg);
     
-    if (k2.is_zero()) return secp256k1_multiply(k1);
+    if (k2.is_zero()) {
+        Secp256k1Point res = secp256k1_multiply(k1);
+        if (k1_neg && !res.infinity) {
+            res.y = mod_sub(BigInt(0), res.y, kFieldPrime);
+        }
+        return res;
+    }
     
     Secp256k1Point P1 = {kGeneratorX, kGeneratorY, false};
     Secp256k1Point P2 = phi(P1);
@@ -1047,9 +1090,8 @@ bool parse_big_int(const std::string& text, BigInt& out) {
         base = 16;
         value = value.substr(2);
     } else {
-        // Heuristic: If it looks like a hex string (even without 0x prefix), treat as hex.
-        // For addresses and keys, we often get hex strings without prefix.
-        if (value.size() >= 32) {
+        // Treat unprefixed strings as hex when exactly 64 chars (256-bit padded hex) or containing [a-fA-F]
+        if (value.size() == 64) {
              base = 16;
         } else {
             bool has_hex = false;

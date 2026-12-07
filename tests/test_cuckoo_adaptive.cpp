@@ -4,6 +4,7 @@
 #include "core/adaptive_filter.hpp"
 #include "system/hardware.hpp"
 #include <iostream>
+#include <array>
 #include <cassert>
 #include <vector>
 #include <cstring>
@@ -97,11 +98,86 @@ void test_small_sets() {
     std::cout << "[OK] Conjuntos pequenos (1..16 itens) 100% preservados.\n";
 }
 
+void test_large_batch_lookup() {
+    std::cout << "[*] Testando lookup_batch acima de 1024 itens (count = 4096)...\n";
+    HardwareInfo hw = detect_hardware();
+    constexpr size_t kCount = 4096;
+    AdaptiveCuckooFilter filter(kCount, hw);
+
+    std::vector<uint8_t> batch(kCount * 20, 0);
+    bool results[kCount]{};
+
+    for (size_t i = 0; i < kCount; ++i) {
+        uint32_t v0 = static_cast<uint32_t>(i * 2654435761u);
+        uint32_t v1 = static_cast<uint32_t>(i ^ 0xA5A55A5Au);
+        std::memcpy(&batch[i * 20], &v0, 4);
+        std::memcpy(&batch[i * 20 + 4], &v1, 4);
+        if (!filter.insert(&batch[i * 20])) {
+            std::cerr << "[FAIL] Falha ao inserir item " << i << " no teste de lote grande\n";
+            exit(1);
+        }
+    }
+
+    filter.lookup_batch(batch.data(), results, kCount);
+    for (size_t i = 0; i < kCount; ++i) {
+        if (!results[i]) {
+            std::cerr << "[FAIL] Falso negativo em lookup_batch no indice " << i << "\n";
+            exit(1);
+        }
+    }
+    std::cout << "[OK] lookup_batch com 4096 itens sem truncamento (100% recall).\n";
+}
+
+void test_move_and_tail_batch() {
+    std::cout << "[*] Testando move semantics e lookup_batch misto/cauda impar (count = 1027)...\n";
+    HardwareInfo hw = detect_hardware();
+    constexpr size_t kInsertCount = 1000;
+    constexpr size_t kQueryCount = 1027; // > 1024 and non-multiple of 4
+
+    AdaptiveCuckooFilter orig(4096, hw);
+    std::vector<uint8_t> batch(kQueryCount * 20, 0);
+    bool results[kQueryCount]{};
+
+    for (size_t i = 0; i < kQueryCount; ++i) {
+        uint32_t v0 = static_cast<uint32_t>((i + 1) * 1140071481u);
+        uint32_t v1 = static_cast<uint32_t>(i ^ 0x5A5AA5A5u);
+        std::memcpy(&batch[i * 20], &v0, 4);
+        std::memcpy(&batch[i * 20 + 4], &v1, 4);
+        if (i < kInsertCount && !orig.insert(&batch[i * 20])) {
+            std::cerr << "[FAIL] Falha ao inserir item " << i << "\n";
+            exit(1);
+        }
+    }
+
+    AdaptiveCuckooFilter moved_ctor(std::move(orig));
+    AdaptiveCuckooFilter moved_assign(16, hw);
+    moved_assign = std::move(moved_ctor);
+
+    moved_assign.lookup_batch(batch.data(), results, kQueryCount);
+    for (size_t i = 0; i < kInsertCount; ++i) {
+        if (!results[i]) {
+            std::cerr << "[FAIL] Falso negativo apos move no indice " << i << "\n";
+            exit(1);
+        }
+    }
+    size_t false_positives = 0;
+    for (size_t i = kInsertCount; i < kQueryCount; ++i) {
+        if (results[i]) ++false_positives;
+    }
+    if (false_positives > 2) {
+        std::cerr << "[FAIL] Taxa de falsos positivos inesperada na cauda negativa: " << false_positives << "\n";
+        exit(1);
+    }
+    std::cout << "[OK] Move semantics e lookup_batch misto (count = 1027) validados.\n";
+}
+
 int main() {
     std::cout << "=== Bchaves: AdaptiveCuckooFilter Test Suite ===\n";
     test_basic_ops();
     test_batch_ops();
     test_small_sets();
+    test_large_batch_lookup();
+    test_move_and_tail_batch();
     std::cout << "\n[SUCCESS] Todos os testes do AdaptiveCuckooFilter passaram!\n";
     return 0;
 }

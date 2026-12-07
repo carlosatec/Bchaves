@@ -40,6 +40,10 @@ public:
 
     AdaptiveCuckooFilter(size_t num_items, const system::HardwareInfo& hw);
     ~AdaptiveCuckooFilter();
+    AdaptiveCuckooFilter(const AdaptiveCuckooFilter&) = delete;
+    AdaptiveCuckooFilter& operator=(const AdaptiveCuckooFilter&) = delete;
+    AdaptiveCuckooFilter(AdaptiveCuckooFilter&& other) noexcept;
+    AdaptiveCuckooFilter& operator=(AdaptiveCuckooFilter&& other) noexcept;
 
     // Inserção (Scalar, não crítico para throughput de busca)
     bool insert(const uint8_t* hash160);
@@ -50,16 +54,22 @@ public:
     // Busca em Lote (SIMD-Optimized)
     void lookup_batch(const uint8_t* hash160_batch, bool* results, size_t count) const;
 
-    // Sobrecargas para uint64_t (compatibilidade com sistema de armadilhas)
+    // Sobrecargas para uint64_t (com mistura SplitMix64 para evitar colapso de zeros)
     bool insert(uint64_t val) {
+        uint64_t h = val * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
         uint8_t buf[20] = {0};
         std::memcpy(buf, &val, 8);
+        std::memcpy(buf + 8, &h, 8);
         return insert(buf);
     }
 
     bool lookup(uint64_t val) const {
+        uint64_t h = val * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
         uint8_t buf[20] = {0};
         std::memcpy(buf, &val, 8);
+        std::memcpy(buf + 8, &h, 8);
         return lookup(buf);
     }
 
@@ -73,7 +83,13 @@ private:
     size_t m_count = 0;
     size_t m_alloc_size = 0;
     bool m_use_huge_pages = false;
+    bool m_has_victim = false;
+    uint16_t m_victim_fp = 0;
+    size_t m_victim_i1 = 0;
+    size_t m_victim_i2 = 0;
     CuckooKernel m_kernel;
+
+    void release() noexcept;
 
     // Inicializa os kernels baseado nas features da CPU
     void select_kernels(const system::HardwareInfo& hw);
@@ -81,12 +97,18 @@ private:
     // Hashing helpers baseados em Zero-Cost (aproveitando o HASH160)
     static inline uint16_t derive_fingerprint(const uint8_t* data) {
         uint16_t fp = (static_cast<uint16_t>(data[0]) << 8) | data[1];
+        if (fp == 0) {
+            fp = (static_cast<uint16_t>(data[8]) << 8) | data[9];
+        }
         return (fp == 0) ? 1 : fp;
     }
 
     inline size_t derive_index(const uint8_t* data) const {
         uint64_t idx;
         std::memcpy(&idx, data + 2, 8);
+        if (idx == 0) {
+            std::memcpy(&idx, data + 8, 8);
+        }
         return idx & m_bucket_mask;
     }
 

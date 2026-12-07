@@ -1,12 +1,11 @@
 # Project State
 
-## Last Updated: 2026-12-06
-## Current Phase: Phase 15: SIMD Integrity, Critical Engine Bugfixes & Formal Verification (Completed & Validated)
+## Last Updated: 2026-12-07
+## Current Phase: Phase 16: High-Velocity Engine & Core Optimization (DONE — 4 Waves Verified)
 
 ## Current Status
-- Executed and validated all 4 waves of Phase 15 (`15-01` through `15-04`) in Ubuntu WSL (`g++ 15.2.0`).
-- Fixed additional issues caught during validation: `AdaptiveCuckooFilter::alt_index` avalanche mixing (`core/adaptive_filter.hpp`), per-lane deterministic Kangaroo jumps + adaptive DP mask (`core/secp256k1_fleet.hpp`, `engine/kangaroo.cpp`), and UBSan unaligned `uint32_t` loads in `core/hash.cpp`.
-- `make clean && make -j4 asan && make clean && make -j4 all && make test` passed 100% with 0 ASan/UBSan errors (`crypto_test`: 84/84, `simd_test`: SSE4.1 & AVX2, `cuckoo_test`, `stress_test`, `e2e_test`).
+- Concluídas todas as 4 ondas da Fase 16: correções críticas (Bech32, DP SplitMix64, Hybrid LCG 128-bit, BSGS mutex/checkpoint, GLV `k1_neg`, `ripemd160_batch4`/NEON), otimizações de velocidade (Kangaroo Pure-Affine Fleet com `gcd = 1`, BSGS simetria `±P`, Address `compress`-only sem cálculo de `Y`), adição em cadeia para `mod_inv`, unroll 5×16 do `ripemd160_batch8`, `W[16]` circular no `Sha256::hash8`, fixes no `hardware.cpp`, remoção dos 6 arquivos SIMD mortos e `Makefile` incremental com `-flto=auto -pthread` e PGO.
+- Validação completa em WSL2 Ubuntu (`g++ 15.2.0`) em Release + ASan/UBSan com 0 falhas (`crypto_test` 107/107, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`, `test_crypto_arm64`).
 
 ## Active Blockers
 - None (optional `make verify-formal` requires `elan`/`lake` Lean 4 toolchain; AVX-512/ARM64 kernels require matching CPU hardware).

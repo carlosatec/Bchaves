@@ -12,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -54,23 +55,29 @@ BigInt& operator+=(BigInt& lhs, const BigInt& rhs);
 // ============================================================
 // Conversion Utilities
 // ============================================================
-inline BigInt bytes32_to_bigint(const std::array<std::uint8_t, 32>& bytes) {
+inline BigInt bytes32_to_bigint(const std::uint8_t* bytes) {
     BigInt out;
-    const std::uint64_t* ptr = reinterpret_cast<const std::uint64_t*>(bytes.data());
-    out.limbs[3] = __builtin_bswap64(ptr[0]);
-    out.limbs[2] = __builtin_bswap64(ptr[1]);
-    out.limbs[1] = __builtin_bswap64(ptr[2]);
-    out.limbs[0] = __builtin_bswap64(ptr[3]);
+    std::uint64_t raw[4];
+    std::memcpy(raw, bytes, 32);
+    out.limbs[3] = __builtin_bswap64(raw[0]);
+    out.limbs[2] = __builtin_bswap64(raw[1]);
+    out.limbs[1] = __builtin_bswap64(raw[2]);
+    out.limbs[0] = __builtin_bswap64(raw[3]);
     return out;
+}
+
+inline BigInt bytes32_to_bigint(const std::array<std::uint8_t, 32>& bytes) {
+    return bytes32_to_bigint(bytes.data());
 }
 
 inline std::array<std::uint8_t, 32> to_bytes32(const BigInt& val) {
     std::array<std::uint8_t, 32> out;
-    std::uint64_t* ptr = reinterpret_cast<std::uint64_t*>(out.data());
-    ptr[0] = __builtin_bswap64(val.limbs[3]);
-    ptr[1] = __builtin_bswap64(val.limbs[2]);
-    ptr[2] = __builtin_bswap64(val.limbs[1]);
-    ptr[3] = __builtin_bswap64(val.limbs[0]);
+    std::uint64_t raw[4];
+    raw[0] = __builtin_bswap64(val.limbs[3]);
+    raw[1] = __builtin_bswap64(val.limbs[2]);
+    raw[2] = __builtin_bswap64(val.limbs[1]);
+    raw[3] = __builtin_bswap64(val.limbs[0]);
+    std::memcpy(out.data(), raw, 32);
     return out;
 }
 BigInt& operator-=(BigInt& lhs, const BigInt& rhs);
@@ -137,7 +144,6 @@ BigInt mod_mul(const BigInt& a, const BigInt& b, const BigInt& p);
 BigInt mod_mul_k1(const BigInt& a, const BigInt& b);
 BigInt mod_square_k1(const BigInt& a);
 bool mul_small_in_place(BigInt& value, std::uint32_t multiplier);
-std::array<std::uint8_t, 32> to_bytes32(const BigInt& value);
 std::string to_hex(const std::vector<std::uint8_t>& data);
 
 }  // namespace bchaves::core

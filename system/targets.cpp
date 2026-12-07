@@ -12,9 +12,11 @@
 #include "core/base58.hpp"
 #include "core/hash.hpp"
 
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <fstream>
 #include <utility>
-#include <cstring>
 
 namespace bchaves::system {
 namespace {
@@ -32,7 +34,7 @@ std::string trim(std::string value) {
 }
 
 bool validate_address_payload(const std::vector<std::uint8_t>& decoded) {
-    if (decoded.size() != 25u) {
+    if (decoded.size() != 25u || decoded[0] != 0x00u) {
         return false;
     }
     bchaves::core::ByteVector body(decoded.begin(), decoded.begin() + 21);
@@ -47,38 +49,75 @@ bool validate_address_p2sh(const std::vector<std::uint8_t>& decoded) {
     return digest[0] == decoded[21] && digest[1] == decoded[22] && digest[2] == decoded[23] && digest[3] == decoded[24];
 }
 
-std::vector<uint8_t> decode_bech32_hash(const std::string& addr) {
-    // Implementação simplificada para extrair o Hash160 de endereços bc1q... (v0)
-    static const char* charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
-    if (addr.size() < 42 || addr.substr(0, 3) != "bc1") return {};
-    
-    // Pula o HRP "bc1" e o separador '1'
-    std::string data = addr.substr(4);
-    std::vector<uint8_t> values;
-    for (char c : data) {
-        const char* p = strchr(charset, c);
-        if (!p) return {};
-        values.push_back(p - charset);
+std::uint32_t bech32_polymod(const std::vector<std::uint8_t>& values) {
+    static constexpr std::uint32_t kGen[5] = {
+        0x3b6a57b2u, 0x26508e6du, 0x1ea119fau, 0x3d4233ddu, 0x2a1462b3u
+    };
+    std::uint32_t chk = 1u;
+    for (std::uint8_t v : values) {
+        const std::uint32_t top = chk >> 25u;
+        chk = ((chk & 0x1ffffffu) << 5u) ^ v;
+        for (int i = 0; i < 5; ++i) {
+            if ((top >> i) & 1u) chk ^= kGen[i];
+        }
     }
-    
-    // Bech32 v0 bits conversion (32 to 256 for extraction of 20 bytes)
-    std::vector<uint8_t> out;
+    return chk;
+}
+
+std::vector<uint8_t> decode_bech32_hash(const std::string& addr) {
+    static constexpr const char* kCharset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+    if (addr.size() < 42u || addr.size() > 90u) return {};
+
+    bool has_lower = false, has_upper = false;
+    std::string lower;
+    lower.reserve(addr.size());
+    for (unsigned char ch : addr) {
+        if (ch >= 'a' && ch <= 'z') has_lower = true;
+        if (ch >= 'A' && ch <= 'Z') has_upper = true;
+        lower.push_back(static_cast<char>(std::tolower(ch)));
+    }
+    if (has_lower && has_upper) return {};
+
+    const std::size_t sep = lower.rfind('1');
+    if (sep == std::string::npos || sep == 0u || sep + 7u > lower.size()) return {};
+    const std::string hrp = lower.substr(0, sep);
+    if (hrp != "bc" && hrp != "tb") return {};
+
+    std::vector<uint8_t> data_values;
+    data_values.reserve(lower.size() - sep - 1u);
+    for (std::size_t i = sep + 1u; i < lower.size(); ++i) {
+        if (lower[i] == '\0') return {};
+        const char* p = std::strchr(kCharset, lower[i]);
+        if (!p) return {};
+        data_values.push_back(static_cast<uint8_t>(p - kCharset));
+    }
+
+    // Verify BIP-173 Bech32 checksum (polymod == 1 for witness v0)
+    std::vector<uint8_t> chk_input;
+    chk_input.reserve(hrp.size() * 2u + 1u + data_values.size());
+    for (unsigned char c : hrp) chk_input.push_back(static_cast<uint8_t>(c >> 5u));
+    chk_input.push_back(0u);
+    for (unsigned char c : hrp) chk_input.push_back(static_cast<uint8_t>(c & 0x1fu));
+    chk_input.insert(chk_input.end(), data_values.begin(), data_values.end());
+    if (bech32_polymod(chk_input) != 1u) return {};
+
+    // Witness version must be 0 ('q'); strip 6-char checksum before 5->8 conversion
+    if (data_values.size() < 8u || data_values[0] != 0u) return {};
+    std::vector<uint8_t> program;
     uint32_t acc = 0;
     int bits = 0;
-    for (uint8_t v : values) {
-        acc = (acc << 5) | v;
+    for (std::size_t i = 1u; i + 6u < data_values.size(); ++i) {
+        acc = (acc << 5u) | data_values[i];
         bits += 5;
         while (bits >= 8) {
             bits -= 8;
-            out.push_back((acc >> bits) & 0xFF);
+            program.push_back(static_cast<uint8_t>((acc >> bits) & 0xFFu));
         }
     }
-    // Para P2WPKH, o primeiro byte é a versão (0) e o segundo é o tamanho (20)
-    // Então o Hash160 começa no índice 2 e tem 20 bytes
-    if (out.size() >= 22 && out[0] == 0) {
-        return std::vector<uint8_t>(out.begin() + 2, out.begin() + 22);
-    }
-    return {};
+    // Reject non-zero or >=5 padding bits per BIP-173
+    if (bits >= 5 || ((acc << (8 - bits)) & 0xFFu) != 0u) return {};
+    if (program.size() != 20u) return {};
+    return program;
 }
 
 bool is_valid_pubkey(TargetType type, const std::string& line) {
@@ -119,7 +158,9 @@ TargetType detect_type(const std::string& line) {
         if (line[0] == '1') return TargetType::address_btc;
         if (line[0] == '3') return TargetType::address_p2sh;
     }
-    if (line.size() >= 42u && line.rfind("bc1", 0) == 0) {
+    if (line.size() >= 42u &&
+        (line.rfind("bc1", 0) == 0 || line.rfind("BC1", 0) == 0 ||
+         line.rfind("tb1", 0) == 0 || line.rfind("TB1", 0) == 0)) {
         return TargetType::address_bech32;
     }
     return TargetType::invalid;
@@ -138,8 +179,8 @@ TargetLoadResult load_target_inline(const std::string& input, bool require_pubke
         result.warnings.push_back({0, "alvo inline invalido"});
         return result;
     }
-    if (require_pubkeys_only && (type == TargetType::address_btc || type == TargetType::address_p2sh || type == TargetType::address_bech32)) {
-        result.warnings.push_back({0, "modo exige public keys, endereco ignorado em alvo inline"});
+    if (require_pubkeys_only && type != TargetType::pubkey_compress && type != TargetType::pubkey_uncompress) {
+        result.warnings.push_back({0, "modo exige public keys, alvo ignorado"});
         return result;
     }
 
@@ -203,8 +244,8 @@ TargetLoadResult load_targets(const std::filesystem::path& file, bool require_pu
             result.warnings.push_back({line_number, "formato invalido (nao e base58 nem pubkey hex)"});
             continue;
         }
-        if (require_pubkeys_only && (type == TargetType::address_btc || type == TargetType::address_p2sh || type == TargetType::address_bech32)) {
-            result.warnings.push_back({line_number, "modo exige public keys, endereco ignorado"});
+        if (require_pubkeys_only && type != TargetType::pubkey_compress && type != TargetType::pubkey_uncompress) {
+            result.warnings.push_back({line_number, "modo exige public keys, alvo ignorado"});
             continue;
         }
 

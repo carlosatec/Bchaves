@@ -9,10 +9,14 @@
  * License:    MIT (c) 2026
  */
 #include "core/secp256k1.hpp"
+#include "core/base58.hpp"
 #include "core/bitcoin_format.hpp"
 #include "core/hash.hpp"
+#include "core/hash_table.hpp"
+#include "core/ripemd160.hpp"
 #include "system/checkpoint.hpp"
 #include "system/cli.hpp"
+#include "system/targets.hpp"
 
 #include <cassert>
 #include <cstring>
@@ -28,7 +32,7 @@ static int g_fail = 0;
 
 #define EXPECT(cond, msg) do { \
     if (!(cond)) { \
-        std::cerr << "[FAIL] " << msg << "\n"; \
+        std::cerr << "[FAIL] " << (msg) << "\n"; \
         ++g_fail; \
     } else { \
         ++g_pass; \
@@ -560,6 +564,272 @@ static void test_checkpoint_roundtrip() {
 }
 
 // ============================================================
+// Phase 16 Regressions: Bech32, Base58, TrapTable, GLV, RIPEMD160, BigInt
+// ============================================================
+static void test_phase16_regressions() {
+    std::cout << "[*] test_phase16_regressions\n";
+
+    // 1. Base58 single/double leading zeros
+    {
+        bool ok = false;
+        auto dec1 = base58_decode("1", &ok);
+        EXPECT(ok && dec1.size() == 1 && dec1[0] == 0x00u, "base58_decode('1') == {0x00}");
+        EXPECT(base58_encode({0x00u}) == "1", "base58_encode({0x00}) == '1'");
+        auto dec2 = base58_decode("11", &ok);
+        EXPECT(ok && dec2.size() == 2 && dec2[0] == 0x00u && dec2[1] == 0x00u, "base58_decode('11') == {0,0}");
+    }
+
+    // 2. Decimal >= 32 chars in parse_big_int (previously misdetected as hex)
+    {
+        BigInt parsed, expected;
+        const std::string dec40 = "1234567890123456789012345678901234567890";
+        EXPECT(parse_big_int(dec40, parsed), "parse_big_int parses 40-digit decimal");
+        EXPECT(parse_big_int("0x03A0C92075C0DBF3B8ACBC5F96CE3F0AD2", expected) && parsed == expected,
+               "parse_big_int 40-digit decimal exact value");
+    }
+
+    // 3. GLV and standard multiply near kCurveOrder - 1, plus batch_mod_inv_k1 & from_jacobian (mod_inv_k1_chain)
+    {
+        const Secp256k1Point g = secp256k1_multiply(BigInt(1));
+        const BigInt k = kCurveOrder - BigInt(1);
+        const Secp256k1Point glv_pt = secp256k1_multiply_glv(k);
+        const Secp256k1Point std_pt = secp256k1_multiply(k);
+        const BigInt neg_gy = mod_sub(kFieldPrime, g.y, kFieldPrime);
+        EXPECT(!glv_pt.infinity && glv_pt.x == g.x && glv_pt.y == neg_gy,
+               "secp256k1_multiply_glv(N-1) == -G");
+        EXPECT(!std_pt.infinity && std_pt.x == g.x && std_pt.y == neg_gy,
+               "secp256k1_multiply(N-1) == -G");
+
+        BigInt vals[3] = {BigInt(1), g.x, kFieldPrime - BigInt(1)};
+        BigInt scratch[3];
+        batch_mod_inv_k1(vals, 3, scratch);
+        EXPECT(vals[0] == BigInt(1), "mod_inv(1) == 1");
+        EXPECT(mod_mul_k1(g.x, vals[1]) == BigInt(1), "addition-chain mod_inv(Gx) * Gx == 1");
+        EXPECT(vals[2] == kFieldPrime - BigInt(1), "addition-chain mod_inv(P-1) == P-1");
+    }
+
+    // 4. RIPEMD-160 multi-block >= 56 bytes and batch4/batch8 correctness + null-lane guard
+    {
+        const char* vec56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        auto r56 = ripemd160(reinterpret_cast<const uint8_t*>(vec56), std::strlen(vec56));
+        EXPECT(to_hex(std::vector<uint8_t>(r56.begin(), r56.end())) == "12a053384a9c0c88e405a06c27dcf49ada62eb2b",
+               "RIPEMD-160 56-byte standard vector");
+
+        uint8_t inputs[8][32];
+        uint8_t out4[4][20];
+        uint8_t out8[8][20];
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 32; ++j) inputs[i][j] = static_cast<uint8_t>((i * 31 + j * 7) & 0xFF);
+        }
+        const uint8_t* ptrs4[4] = {inputs[0], inputs[1], inputs[2], inputs[3]};
+        uint8_t* optrs4[4] = {out4[0], out4[1], out4[2], out4[3]};
+        ripemd160_batch4(ptrs4, 32, optrs4);
+
+        const uint8_t* ptrs8[8] = {inputs[0], inputs[1], inputs[2], inputs[3],
+                                   inputs[4], inputs[5], inputs[6], inputs[7]};
+        uint8_t* optrs8[8] = {out8[0], out8[1], out8[2], out8[3],
+                              out8[4], out8[5], out8[6], out8[7]};
+        ripemd160_batch8(ptrs8, 32, optrs8);
+
+        bool batch_ok = true;
+        for (int i = 0; i < 8; ++i) {
+            auto ref = ripemd160(inputs[i], 32);
+            if (i < 4 && std::memcmp(out4[i], ref.data(), 20) != 0) batch_ok = false;
+            if (std::memcmp(out8[i], ref.data(), 20) != 0) batch_ok = false;
+        }
+        EXPECT(batch_ok, "ripemd160_batch4 and ripemd160_batch8 match scalar on all 8 lanes");
+
+        // Null lane must not crash or corrupt valid lanes
+        uint8_t out_null[20]{};
+        const uint8_t* partial8[8] = {inputs[0], nullptr, inputs[2], nullptr, inputs[4], inputs[5], nullptr, inputs[7]};
+        uint8_t* opartial8[8] = {out8[0], nullptr, out8[2], nullptr, out8[4], out8[5], nullptr, out_null};
+        ripemd160_batch8(partial8, 32, opartial8);
+        auto ref7 = ripemd160(inputs[7], 32);
+        EXPECT(std::memcmp(out_null, ref7.data(), 20) == 0, "ripemd160_batch8 safe with null lanes");
+    }
+
+    // 5. Bech32 validation and require_pubkeys_only in targets.cpp
+    {
+        auto res = bchaves::system::load_target_inline("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", false);
+        EXPECT(res.entries.size() == 1 && res.warnings.empty(), "load_target_inline accepts valid Bech32 P2WPKH");
+        if (res.entries.size() == 1) {
+            EXPECT(to_hex(res.entries[0].payload) == "751e76e8199196d454941c45d1b3a323f1433bd6",
+                   "Bech32 witness program exact match");
+        }
+
+        auto mixed = bchaves::system::load_target_inline("Bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4", false);
+        EXPECT(mixed.entries.empty() && !mixed.warnings.empty(), "load_target_inline rejects mixed-case Bech32");
+
+        auto bad_cs = bchaves::system::load_target_inline("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5", false);
+        EXPECT(bad_cs.entries.empty() && !bad_cs.warnings.empty(), "load_target_inline rejects corrupted Bech32 checksum");
+
+        auto only_h160 = bchaves::system::load_target_inline("751e76e8199196d454941c45d1b3a323f1433bd6", true);
+        EXPECT(only_h160.entries.empty() && !only_h160.warnings.empty(), "require_pubkeys_only rejects hash160");
+
+        auto only_addr = bchaves::system::load_target_inline("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", true);
+        EXPECT(only_addr.entries.empty() && !only_addr.warnings.empty(), "require_pubkeys_only rejects P2PKH address");
+
+        auto only_pk = bchaves::system::load_target_inline(
+            "0279BE667EF9DCBBAC55A06295CE870B07029BFCDB2DCE28D959F2815B16F81798", true);
+        EXPECT(only_pk.entries.size() == 1 && only_pk.warnings.empty(), "require_pubkeys_only accepts compressed pubkey");
+    }
+
+    // 6. TrapTable with 10,000 DP keys (16 trailing zero bits)
+    {
+        TrapTable table(32768);
+        bool all_inserted = true;
+        for (uint64_t i = 1; i <= 10000; ++i) {
+            BigInt x(i * 0x12345ULL);
+            x.limbs[0] &= ~0xFFFFULL; // force 16 trailing zeros
+            x.limbs[1] = i;
+            BigInt dist(i * 7ULL + 3ULL);
+            if (!table.insert(x, (i & 1u) != 0, dist, (i & 2u) != 0)) {
+                all_inserted = false;
+                break;
+            }
+        }
+        EXPECT(all_inserted, "TrapTable inserts 10k DP keys");
+        bool all_found = true;
+        for (uint64_t i = 1; i <= 10000; ++i) {
+            BigInt x(i * 0x12345ULL);
+            x.limbs[0] &= ~0xFFFFULL;
+            x.limbs[1] = i;
+            BigInt out_dist;
+            bool out_wild = false;
+            if (!table.lookup(x, (i & 1u) != 0, out_dist, out_wild) ||
+                out_dist != BigInt(i * 7ULL + 3ULL) ||
+                out_wild != ((i & 2u) != 0)) {
+                all_found = false;
+                break;
+            }
+        }
+        EXPECT(all_found, "TrapTable retrieves all 10k DP keys accurately");
+    }
+
+    // 7. CLI --help succeeds cleanly & strict CLI integer parsing
+    {
+        bchaves::system::AddressOptions options;
+        std::string error;
+        std::vector<std::string> args = {"address", "--help"};
+        auto argv = make_argv(args);
+        EXPECT(bchaves::system::parse_address_cli(static_cast<int>(argv.size()), argv.data(), options, error) &&
+               options.help, "address --help succeeds");
+
+        std::vector<std::string> bad_neg = {"address", "targets.txt", "-b", "40", "-t", " -5"};
+        auto argv_neg = make_argv(bad_neg);
+        EXPECT(!bchaves::system::parse_address_cli(static_cast<int>(argv_neg.size()), argv_neg.data(), options, error),
+               "CLI rejects leading-space negative thread count");
+
+        std::vector<std::string> bad_ram = {"address", "targets.txt", "-b", "40", "--max-ram", ""};
+        auto argv_ram = make_argv(bad_ram);
+        EXPECT(!bchaves::system::parse_address_cli(static_cast<int>(argv_ram.size()), argv_ram.data(), options, error),
+               "CLI rejects empty --max-ram");
+
+        bchaves::system::KangarooOptions kopts;
+        std::vector<std::string> bad_bits = {"kangaroo", "target.txt", "-r", "bits:64abc"};
+        auto argv_bits = make_argv(bad_bits);
+        EXPECT(!bchaves::system::parse_kangaroo_cli(static_cast<int>(argv_bits.size()), argv_bits.data(), kopts, error),
+               "Kangaroo rejects trailing garbage in -r bits:64abc");
+    }
+
+    // 8. Sha256 multi-block (>= 56B), hash4 & hash8 (33B and 65B) + null lanes
+    {
+        const char* nist56 = "abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq";
+        auto h56 = sha256(reinterpret_cast<const uint8_t*>(nist56), std::strlen(nist56));
+        EXPECT(to_hex(std::vector<uint8_t>(h56.begin(), h56.end())) ==
+               "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+               "SHA-256 56-byte NIST vector");
+
+        uint8_t in65[8][65];
+        uint8_t out4[4][32];
+        uint8_t out8[8][32];
+        for (int i = 0; i < 8; ++i) {
+            for (int j = 0; j < 65; ++j) {
+                in65[i][j] = static_cast<uint8_t>((i * 41 + j * 13 + 3) & 0xFF);
+            }
+        }
+        in65[0][0] = 0x02; in65[1][0] = 0x03; in65[2][0] = 0x04; in65[3][0] = 0x02;
+
+        const uint8_t* p4[4] = {in65[0], in65[1], in65[2], in65[3]};
+        uint8_t* o4[4] = {out4[0], out4[1], out4[2], out4[3]};
+        const uint8_t* p8[8] = {in65[0], in65[1], in65[2], in65[3], in65[4], in65[5], in65[6], in65[7]};
+        uint8_t* o8[8] = {out8[0], out8[1], out8[2], out8[3], out8[4], out8[5], out8[6], out8[7]};
+
+        for (std::size_t len : {std::size_t(33), std::size_t(65)}) {
+            Sha256::hash4(p4, len, o4);
+            Sha256::hash8(p8, len, o8);
+            bool ok = true;
+            for (int i = 0; i < 8; ++i) {
+                auto ref = sha256(in65[i], len);
+                if (i < 4 && std::memcmp(out4[i], ref.data(), 32) != 0) ok = false;
+                if (std::memcmp(out8[i], ref.data(), 32) != 0) ok = false;
+            }
+            EXPECT(ok, (len == 33 ? "Sha256::hash4 and hash8 exact on 33-byte inputs"
+                                  : "Sha256::hash4 and hash8 exact on 65-byte inputs"));
+        }
+
+        // Null-lane partial safety
+        uint8_t lane7_out[32]{};
+        const uint8_t* partial8[8] = {in65[0], nullptr, in65[2], nullptr, in65[4], in65[5], nullptr, in65[7]};
+        uint8_t* opartial8[8] = {out8[0], nullptr, out8[2], nullptr, out8[4], out8[5], nullptr, lane7_out};
+        Sha256::hash8(partial8, 33, opartial8);
+        auto ref7 = sha256(in65[7], 33);
+        EXPECT(std::memcmp(lane7_out, ref7.data(), 32) == 0, "Sha256::hash8 safe with null lanes");
+    }
+
+    // 9. RIPEMD-160 empty vector & non-32B batch fallback + Base58 edge cases
+    {
+        auto r0 = ripemd160(nullptr, 0);
+        EXPECT(to_hex(std::vector<uint8_t>(r0.begin(), r0.end())) ==
+               "9c1185a5c5e9fc54612808977ee8f548b2258d31",
+               "RIPEMD-160 empty string standard vector");
+
+        EXPECT(!is_base58_string(""), "is_base58_string rejects empty");
+        EXPECT(!is_base58_string(std::string("\0", 1)), "is_base58_string rejects embedded NUL");
+        EXPECT(!is_base58_string("1OIl0"), "is_base58_string rejects ambiguous chars");
+        bool ok = true;
+        auto dec_nul = base58_decode(std::string("\0", 1), &ok);
+        EXPECT(!ok && dec_nul.empty(), "base58_decode rejects embedded NUL");
+        const std::vector<uint8_t> mixed_b58 = {0x00u, 0x00u, 0x01u, 0xFFu};
+        const std::string enc_mixed = base58_encode(mixed_b58);
+        EXPECT(base58_decode(enc_mixed, &ok) == mixed_b58 && ok, "base58 round-trips mixed leading zeros");
+    }
+
+    // 10. 78-digit decimal parse_big_int & negative deserialize_pubkey & batch_normalize infinity edge cases
+    {
+        const BigInt nm1 = kCurveOrder - BigInt(1);
+        const std::string dec78 = bigint_to_decimal(nm1);
+        BigInt parsed_nm1;
+        EXPECT(parse_big_int(dec78, parsed_nm1) && parsed_nm1 == nm1,
+               "parse_big_int round-trips 77/78-digit decimal kCurveOrder - 1");
+
+        EXPECT(deserialize_pubkey(nullptr, 33).infinity, "deserialize_pubkey rejects nullptr");
+        uint8_t bad_prefix[33]{};
+        bad_prefix[0] = 0x05u;
+        bad_prefix[32] = 0x01u;
+        EXPECT(deserialize_pubkey(bad_prefix, 33).infinity, "deserialize_pubkey rejects bad prefix");
+
+        uint8_t bad_x[33]{};
+        std::memset(bad_x, 0xFF, sizeof(bad_x));
+        bad_x[0] = 0x02u;
+        EXPECT(deserialize_pubkey(bad_x, 33).infinity, "deserialize_pubkey rejects x >= P");
+
+        // batch_normalize with infinity points at index 0, middle, end
+        const Secp256k1Point g = secp256k1_multiply(BigInt(1));
+        PointJacobian pj[4] = {
+            {0, 0, 0},
+            to_jacobian(g.x, g.y),
+            {0, 0, 0},
+            to_jacobian(g.x, g.y)
+        };
+        Secp256k1Point out[4];
+        batch_normalize(pj, out, 4);
+        EXPECT(out[0].infinity && !out[1].infinity && out[1].x == g.x && out[2].infinity && !out[3].infinity,
+               "batch_normalize preserves infinity at index 0 and middle");
+    }
+}
+
+// ============================================================
 // Main
 // ============================================================
 int main() {
@@ -582,6 +852,7 @@ int main() {
     test_batch_normalize();
     test_cli_contracts();
     test_checkpoint_roundtrip();
+    test_phase16_regressions();
 
     std::cout << "\n=== Results: " << g_pass << " passed, " << g_fail << " failed ===\n";
     if (g_fail > 0) {

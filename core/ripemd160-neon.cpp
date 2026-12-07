@@ -10,7 +10,7 @@
 #include <cstdint>
 #include <cstring>
 
-#if defined(__aarch64__) || defined(__arm__)
+#if defined(__aarch64__) || (defined(__arm__) && defined(__ARM_NEON))
 #include <arm_neon.h>
 
 namespace bchaves::core {
@@ -21,26 +21,23 @@ namespace bchaves::core {
 #define OR_N vorrq_u32
 #define BIC_N vbicq_u32
 #define NOT_N(x) veorq_u32(x, vdupq_n_u32(0xFFFFFFFFu))
-#define ROTL_N(x, n) vorrq_u32(vshlq_n_u32(x, n), vshrq_n_u32(x, 32 - (n)))
+#define ROTL_N(x, n) vorrq_u32(vshlq_u32((x), vdupq_n_s32(static_cast<int32_t>(n))), vshlq_u32((x), vdupq_n_s32(static_cast<int32_t>(n) - 32)))
 
 /**
  * @brief RIPEMD-160 Batch 4 usando registros NEON de 128-bit.
  */
 void ripemd160_batch4_neon(const uint8_t* const data[4], size_t length, uint8_t* const out[4]) {
     if (length != 32) {
-        // Fallback para tamanhos não padrão (raro no loop de endereços)
-        for(int i=0; i<4; ++i) {
-            // Chamada escalar (externa ou via header)
-        }
         return;
     }
 
     alignas(16) uint32_t X[16][4];
     for (int i = 0; i < 4; ++i) {
-        const uint32_t* p = (const uint32_t*)data[i];
-        for(int j=0; j<8; ++j) X[j][i] = p[j];
+        for (int j = 0; j < 8; ++j) {
+            std::memcpy(&X[j][i], data[i] + j * 4, sizeof(uint32_t));
+        }
         X[8][i] = 0x80u;
-        for(int j=9; j<14; ++j) X[j][i] = 0;
+        for (int j = 9; j < 14; ++j) X[j][i] = 0;
         X[14][i] = 256; X[15][i] = 0;
     }
 
@@ -63,7 +60,7 @@ void ripemd160_batch4_neon(const uint8_t* const data[4], size_t length, uint8_t*
         if (j <= 15) { fj = XOR_N(bl, XOR_N(cl, dl)); kj = vdupq_n_u32(0); kjp = vdupq_n_u32(0x50a28be6u); fjp = XOR_N(br, OR_N(cr, NOT_N(dr))); }
         else if (j <= 31) { fj = OR_N(AND_N(bl, cl), BIC_N(dl, bl)); kj = vdupq_n_u32(0x5a827999u); kjp = vdupq_n_u32(0x5c4dd124u); fjp = OR_N(AND_N(br, dr), BIC_N(cr, dr)); }
         else if (j <= 47) { fj = XOR_N(OR_N(bl, NOT_N(cl)), dl); kj = vdupq_n_u32(0x6ed9eba1u); kjp = vdupq_n_u32(0x6d703ef3u); fjp = XOR_N(OR_N(br, NOT_N(cr)), dr); }
-        else if (j <= 63) { fj = OR_N(AND_N(bl, dl), BIC_N(cl, dl)); kj = vdupq_n_u32(0x8f1bbcdcu); kjp = vdupq_n_u32(0x7a6d76e9u); fjp = OR_N(AND_N(br, br), BIC_N(br, dr)); }
+        else if (j <= 63) { fj = OR_N(AND_N(bl, dl), BIC_N(cl, dl)); kj = vdupq_n_u32(0x8f1bbcdcu); kjp = vdupq_n_u32(0x7a6d76e9u); fjp = OR_N(AND_N(br, cr), BIC_N(dr, br)); }
         else { fj = XOR_N(bl, OR_N(cl, NOT_N(dl))); kj = vdupq_n_u32(0xa953fd4eu); kjp = vdupq_n_u32(0); fjp = XOR_N(br, XOR_N(cr, dr)); }
 
         uint32x4_t xj = vld1q_u32(X[r[j]]);
@@ -88,9 +85,12 @@ void ripemd160_batch4_neon(const uint8_t* const data[4], size_t length, uint8_t*
     uint32_t a0[4], a1[4], a2[4], a3[4], a4[4];
     vst1q_u32(a0, h0); vst1q_u32(a1, h1); vst1q_u32(a2, h2); vst1q_u32(a3, h3); vst1q_u32(a4, h4);
     
-    for (int i = 0; i < 4; ++i) { 
-        uint32_t* o = (uint32_t*)out[i]; 
-        o[0] = a0[i]; o[1] = a1[i]; o[2] = a2[i]; o[3] = a3[i]; o[4] = a4[i]; 
+    for (int i = 0; i < 4; ++i) {
+        std::memcpy(out[i], &a0[i], 4);
+        std::memcpy(out[i] + 4, &a1[i], 4);
+        std::memcpy(out[i] + 8, &a2[i], 4);
+        std::memcpy(out[i] + 12, &a3[i], 4);
+        std::memcpy(out[i] + 16, &a4[i], 4);
     }
 }
 

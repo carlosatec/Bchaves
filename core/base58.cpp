@@ -17,6 +17,9 @@ namespace {
 constexpr char kAlphabet[] = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
 int alphabet_index(char ch) {
+    if (ch == '\0') {
+        return -1;
+    }
     const char* found = std::strchr(kAlphabet, ch);
     return found == nullptr ? -1 : static_cast<int>(found - kAlphabet);
 }
@@ -41,7 +44,7 @@ std::string base58_encode(const std::vector<std::uint8_t>& input) {
     }
 
     std::vector<std::uint8_t> digits((input.size() * 138u) / 100u + 1u, 0u);
-    std::size_t digits_length = 1u;
+    std::size_t digits_length = 0u;
 
     for (const std::uint8_t byte : input) {
         int carry = byte;
@@ -77,7 +80,7 @@ std::vector<std::uint8_t> base58_decode(const std::string& input, bool* ok) {
     }
 
     std::vector<std::uint8_t> output((input.size() * 733u) / 1000u + 1u, 0u);
-    std::size_t output_length = 1u;
+    std::size_t output_length = 0u;
 
     for (const char ch : input) {
         const int carry_input = alphabet_index(ch);

@@ -73,24 +73,28 @@ static uint64_t find_coprime_step(uint64_t n) {
 
 // ===== HYBRID: estado global atômico =====
 alignas(64) static std::atomic<uint64_t> g_chunk_counter{0};
+static std::mutex g_chunk_claim_mtx;
 static constexpr uint64_t kNoActiveHybridChunk = std::numeric_limits<uint64_t>::max();
-static constexpr std::size_t kMaxHybridThreads = 256;
-alignas(64) static std::array<std::atomic<uint64_t>, kMaxHybridThreads> g_active_chunks{};
+static std::unique_ptr<std::atomic<uint64_t>[]> g_active_chunks;
+static std::size_t g_active_chunks_size = 0;
 static uint64_t g_hybrid_chunk_size   = 0;
 static uint64_t g_hybrid_total_chunks = 0;
 static uint64_t g_chunk_step          = 0;
 
-static void reset_active_hybrid_chunks() {
-    for (auto& active : g_active_chunks) {
-        active.store(kNoActiveHybridChunk, std::memory_order_relaxed);
+static void reset_active_hybrid_chunks(std::uint32_t num_threads) {
+    std::lock_guard<std::mutex> lock(g_chunk_claim_mtx);
+    g_active_chunks_size = num_threads;
+    g_active_chunks = (num_threads > 0) ? std::make_unique<std::atomic<uint64_t>[]>(num_threads) : nullptr;
+    for (std::size_t i = 0; i < g_active_chunks_size; ++i) {
+        g_active_chunks[i].store(kNoActiveHybridChunk, std::memory_order_relaxed);
     }
 }
 
 static uint64_t hybrid_safe_checkpoint_counter(std::uint32_t num_threads) {
+    std::lock_guard<std::mutex> lock(g_chunk_claim_mtx);
     uint64_t safe = g_chunk_counter.load(std::memory_order_acquire);
-    const std::uint32_t capped_threads =
-        std::min<std::uint32_t>(num_threads, static_cast<std::uint32_t>(g_active_chunks.size()));
-    for (std::uint32_t i = 0; i < capped_threads; ++i) {
+    const std::size_t capped_threads = std::min<std::size_t>(num_threads, g_active_chunks_size);
+    for (std::size_t i = 0; i < capped_threads; ++i) {
         const uint64_t active = g_active_chunks[i].load(std::memory_order_acquire);
         if (active != kNoActiveHybridChunk) safe = std::min(safe, active);
     }
@@ -165,9 +169,15 @@ bool resolve_range(const bchaves::system::AddressOptions& options,
         start.limbs[bit_idx / 64] = (1ULL << (bit_idx % 64));
     }
 
-    // end = 2^(bits) - 1
+    // end = min(2^(bits) - 1, kCurveOrder - 1)
     for (std::uint32_t i = 0; i < options.bits; ++i) {
         end.limbs[i / 64] |= (1ULL << (i % 64));
+    }
+    if (end >= bchaves::core::kCurveOrder) {
+        end = bchaves::core::kCurveOrder - bchaves::core::BigInt(1);
+    }
+    if (start > end) {
+        start = bchaves::core::BigInt(1);
     }
     
     std::cout << "[+] Bit range: " << options.bits << " bits\n";
@@ -187,32 +197,33 @@ void run_hybrid_worker(
     std::mutex&                  found_mutex,
     volatile std::sig_atomic_t&  interrupt)
 {
-    static constexpr size_t kBatch = 1024;
+    static constexpr size_t kHalfBatch = 2048;
+    static constexpr size_t kBatch = kHalfBatch * 2;
 
     const auto G  = bchaves::core::secp256k1_multiply(bchaves::core::BigInt(1));
     const auto bG = bchaves::core::secp256k1_multiply(bchaves::core::BigInt(kBatch));
     const bchaves::core::BigInt big_chunk(g_hybrid_chunk_size);
     const bchaves::core::BigInt batch_step(kBatch);
 
-    static bchaves::core::Secp256k1Point Gn[512];
+    static bchaves::core::Secp256k1Point Gn[kHalfBatch];
     static bchaves::core::Secp256k1Point _2Gn;
     static std::once_flag init_gn;
     std::call_once(init_gn, [&](){
         bchaves::core::PointJacobian j = bchaves::core::to_jacobian(G.x, G.y);
-        bchaves::core::PointJacobian g_batch[512];
-        for(int i=0; i<512; ++i) {
+        bchaves::core::PointJacobian g_batch[kHalfBatch];
+        for(size_t i=0; i<kHalfBatch; ++i) {
             g_batch[i] = j;
             j = bchaves::core::add_points_mixed(j, G);
         }
-        bchaves::core::batch_normalize(g_batch, Gn, 512);
+        bchaves::core::batch_normalize(g_batch, Gn, kHalfBatch);
         
-        bchaves::core::PointJacobian j1024 = bchaves::core::to_jacobian(bG.x, bG.y);
-        bchaves::core::batch_normalize(&j1024, &_2Gn, 1);
+        bchaves::core::PointJacobian j_step = bchaves::core::to_jacobian(bG.x, bG.y);
+        bchaves::core::batch_normalize(&j_step, &_2Gn, 1);
     });
 
-        bool do_compress = options.type == bchaves::system::SearchType::compress || options.type == bchaves::system::SearchType::both;
-        bool do_uncompress = options.type == bchaves::system::SearchType::uncompress || options.type == bchaves::system::SearchType::both;
-        const bool calculate_y = true; // MUST always be true to correctly evaluate parity in endomorphism reconstuction
+    const bool do_compress = options.type == bchaves::system::SearchType::compress || options.type == bchaves::system::SearchType::both;
+    const bool do_uncompress = options.type == bchaves::system::SearchType::uncompress || options.type == bchaves::system::SearchType::both;
+    const bool calculate_y = do_uncompress;
 
     bchaves::core::Secp256k1Point batch_affine[8];
     uint32_t batch_offsets[8];
@@ -225,17 +236,29 @@ void run_hybrid_worker(
     std::uint8_t* ripemd_ptr[8];
     const std::uint8_t* data_ptr[8];
     alignas(32) std::uint8_t pub_bufs[8][65];
+    for (int u = 0; u < 8; ++u) {
+        data_ptr[u] = pub_bufs[u];
+        sha_ptr[u] = batch_sha_out[u];
+        sha_in_ptr[u] = batch_sha_out[u];
+        ripemd_ptr[u] = batch_ripemd_out[u];
+    }
 
     while (!interrupt && !found.load(std::memory_order_relaxed)) {
-        const uint64_t my_idx = g_chunk_counter.fetch_add(1, std::memory_order_relaxed);
-        if (my_idx >= g_hybrid_total_chunks) break;
-        if (tid < g_active_chunks.size()) {
-            g_active_chunks[tid].store(my_idx, std::memory_order_release);
+        uint64_t my_idx = 0;
+        {
+            std::lock_guard<std::mutex> claim_lock(g_chunk_claim_mtx);
+            my_idx = g_chunk_counter.load(std::memory_order_relaxed);
+            if (my_idx >= g_hybrid_total_chunks) break;
+            g_chunk_counter.store(my_idx + 1, std::memory_order_relaxed);
+            if (tid < g_active_chunks_size) {
+                g_active_chunks[tid].store(my_idx, std::memory_order_release);
+            }
         }
         
-        // LCG puro: gcd(g_chunk_step, g_hybrid_total_chunks) == 1
-        // garante bijeção (cobertura total sem repetições).
-        const uint64_t chunk_id = (my_idx * g_chunk_step) % g_hybrid_total_chunks;
+        // LCG puro em 128 bits: gcd(g_chunk_step, g_hybrid_total_chunks) == 1
+        // garante bijeção (cobertura total sem repetições mesmo para não-potência de 2).
+        const uint64_t chunk_id = static_cast<uint64_t>(
+            (static_cast<unsigned __int128>(my_idx) * g_chunk_step) % g_hybrid_total_chunks);
 
         bchaves::core::BigInt cur_key = range_start;
         cur_key += bchaves::core::BigInt(chunk_id) * big_chunk;
@@ -250,17 +273,17 @@ void run_hybrid_worker(
             chunk_key_count = std::min(chunk_key_count, remaining_u64);
         }
         if (chunk_key_count == 0) {
-            if (tid < g_active_chunks.size()) {
+            if (tid < g_active_chunks_size) {
                 g_active_chunks[tid].store(kNoActiveHybridChunk, std::memory_order_release);
             }
             continue;
         }
 
-        bchaves::core::BigInt center_key = cur_key + bchaves::core::BigInt(512);
+        bchaves::core::BigInt center_key = cur_key + bchaves::core::BigInt(kHalfBatch);
         bchaves::core::Secp256k1Point startP = bchaves::core::secp256k1_multiply(center_key);
 
-        bchaves::core::BigInt dx[513];
-        bchaves::core::BigInt dx_inv[513];
+        std::vector<bchaves::core::BigInt> dx(kHalfBatch + 1);
+        std::vector<bchaves::core::BigInt> dx_inv(kHalfBatch + 1);
 
         uint64_t done = 0;
         for (;
@@ -270,36 +293,31 @@ void run_hybrid_worker(
             const uint32_t valid_offsets_limit =
                 static_cast<uint32_t>(std::min<uint64_t>(kBatch, chunk_key_count - done));
 
-            for(int i=0; i<512; ++i) {
+            for(size_t i=0; i<kHalfBatch; ++i) {
                 dx[i] = bchaves::core::mod_sub(Gn[i].x, startP.x, bchaves::core::kFieldPrime);
             }
-            dx[512] = bchaves::core::mod_sub(_2Gn.x, startP.x, bchaves::core::kFieldPrime);
+            dx[kHalfBatch] = bchaves::core::mod_sub(_2Gn.x, startP.x, bchaves::core::kFieldPrime);
             
-            bchaves::core::batch_mod_inv_k1(dx, 513, dx_inv);
+            bchaves::core::batch_mod_inv_k1(dx.data(), kHalfBatch + 1, dx_inv.data());
 
             auto check_batch_fn = [&](const bchaves::core::Secp256k1Point* pts, int lane_count, int endo_variant) {
-                // Lambda factors for reconstruction
                 bchaves::core::BigInt lambda_factor;
                 if (endo_variant == 0) lambda_factor = 1;
                 else if (endo_variant == 1) lambda_factor = bchaves::core::kGLV_Lambda;
                 else if (endo_variant == 2) lambda_factor = bchaves::core::kGLV_Lambda2;
 
-                auto hash_and_check = [&](bool is_compress, int parity_override) {
-                    size_t p_len = is_compress ? 33 : 65;
-                    const int valid_lanes = lane_count;
-                    for(int u=0; u<valid_lanes; ++u) {
-                        data_ptr[u] = pub_bufs[u];
-                        sha_ptr[u] = batch_sha_out[u];
-                        sha_in_ptr[u] = batch_sha_out[u];
-                        ripemd_ptr[u] = batch_ripemd_out[u];
+                // Pre-serialize X once for all valid lanes (and pad unused lanes)
+                for (int u = 0; u < lane_count; ++u) {
+                    bchaves::core::store_bigint_be32(pts[u].x.limbs.data(), pub_bufs[u] + 1);
+                }
 
+                auto hash_and_check = [&](bool is_compress, int parity_override) {
+                    const size_t p_len = is_compress ? 33 : 65;
+                    for (int u = 0; u < lane_count; ++u) {
                         if (is_compress) {
-                            pub_bufs[u][0] = parity_override;
-                            bchaves::core::store_bigint_be32(pts[u].x.limbs.data(), pub_bufs[u] + 1);
+                            pub_bufs[u][0] = static_cast<std::uint8_t>(parity_override);
                         } else {
                             pub_bufs[u][0] = 0x04;
-                            bchaves::core::store_bigint_be32(pts[u].x.limbs.data(), pub_bufs[u] + 1);
-                            
                             bchaves::core::BigInt y_val = pts[u].y;
                             if (parity_override == 3) {
                                 y_val = bchaves::core::mod_sub(bchaves::core::kFieldPrime, y_val, bchaves::core::kFieldPrime);
@@ -308,12 +326,8 @@ void run_hybrid_worker(
                         }
                     }
 
-                    for (int u = valid_lanes; u < 8; ++u) {
-                        std::memcpy(pub_bufs[u], pub_bufs[valid_lanes - 1], p_len);
-                        data_ptr[u] = pub_bufs[u];
-                        sha_ptr[u] = batch_sha_out[u];
-                        sha_in_ptr[u] = batch_sha_out[u];
-                        ripemd_ptr[u] = batch_ripemd_out[u];
+                    for (int u = lane_count; u < 8; ++u) {
+                        std::memcpy(pub_bufs[u], pub_bufs[lane_count - 1], p_len);
                     }
 
                     bchaves::core::Sha256::hash8(data_ptr, p_len, sha_ptr);
@@ -321,46 +335,42 @@ void run_hybrid_worker(
 
                     bool filter_results[8] = {true, true, true, true, true, true, true, true};
                     if (matcher.filter) {
-                        // O AdaptiveCuckooFilter gerencia seu próprio despacho SIMD interno
                         matcher.filter->lookup_batch(batch_ripemd_out[0], filter_results, 8);
                     }
 
-                    for(int u=0; u<valid_lanes; ++u) {
-                        if (matcher.filter) {
-                             if (!filter_results[u]) continue;
-                        }
+                    for (int u = 0; u < lane_count; ++u) {
+                        if (matcher.filter && !filter_results[u]) continue;
 
                         std::array<uint8_t, 20> current_hash;
                         std::memcpy(current_hash.data(), batch_ripemd_out[u], 20);
 
                         if (std::binary_search(matcher.hashes.begin(), matcher.hashes.end(), current_hash)) {
-                            // Encontrou algum alvo.
                             std::lock_guard<std::mutex> lock(found_mutex);
-                                if (!found.load()) {
-                                    bchaves::core::BigInt match_key = cur_key + bchaves::core::BigInt(batch_offsets[u]);
-                                    
-                                    if (endo_variant != 0) {
-                                        match_key = bchaves::core::mod_mul(match_key, lambda_factor, bchaves::core::kCurveOrder);
-                                    }
-                                    
-                                    const bool checked_is_odd = is_compress
-                                        ? (parity_override == 0x03)
-                                        : (parity_override == 3 ? !pts[u].y.is_odd() : pts[u].y.is_odd());
+                            if (!found.load()) {
+                                bchaves::core::BigInt match_key = cur_key + bchaves::core::BigInt(batch_offsets[u]);
 
-                                    if (endo_variant == 0) {
-                                        if (pts[u].y.is_odd() != checked_is_odd) {
-                                            match_key = bchaves::core::kCurveOrder - match_key;
-                                        }
-                                    } else {
-                                        bchaves::core::Secp256k1Point pub = bchaves::core::secp256k1_multiply(match_key);
-                                        if (pub.y.is_odd() != checked_is_odd) {
-                                            match_key = bchaves::core::kCurveOrder - match_key;
-                                        }
-                                    }
-
-                                    bchaves::core::derive_key_info(match_key, found_key);
-                                    found = true;
+                                if (endo_variant != 0) {
+                                    match_key = bchaves::core::mod_mul(match_key, lambda_factor, bchaves::core::kCurveOrder);
                                 }
+
+                                const bool checked_is_odd = is_compress
+                                    ? (parity_override == 0x03)
+                                    : (parity_override == 3 ? !pts[u].y.is_odd() : pts[u].y.is_odd());
+
+                                if (endo_variant == 0 && calculate_y) {
+                                    if (pts[u].y.is_odd() != checked_is_odd) {
+                                        match_key = bchaves::core::kCurveOrder - match_key;
+                                    }
+                                } else {
+                                    bchaves::core::Secp256k1Point pub = bchaves::core::secp256k1_multiply(match_key);
+                                    if (pub.y.is_odd() != checked_is_odd) {
+                                        match_key = bchaves::core::kCurveOrder - match_key;
+                                    }
+                                }
+
+                                bchaves::core::derive_key_info(match_key, found_key);
+                                found = true;
+                            }
                         }
                     }
                 };
@@ -385,7 +395,7 @@ void run_hybrid_worker(
                     bchaves::core::Secp256k1Point endo2[8];
                     for(int u=0; u<lane_count; ++u) {
                         endo1[u].x = bchaves::core::mod_mul_k1(batch_affine[u].x, bchaves::core::kGLV_Beta);
-                        endo1[u].y = batch_affine[u].y; // y is not actually used correctly for endo, but parity check fixes it
+                        endo1[u].y = batch_affine[u].y;
                         
                         endo2[u].x = bchaves::core::mod_mul_k1(batch_affine[u].x, bchaves::core::kGLV_Beta2);
                         endo2[u].y = batch_affine[u].y;
@@ -408,9 +418,9 @@ void run_hybrid_worker(
                 }
             };
             
-            push_point(startP.x, startP.y, 512);
+            push_point(startP.x, startP.y, static_cast<uint32_t>(kHalfBatch));
 
-            for(int i=0; i<511; ++i) {
+            for(size_t i=0; i<kHalfBatch - 1; ++i) {
                 bchaves::core::BigInt dy, _s, _p, dyn;
                 
                 // pp = startP + Gn[i]
@@ -422,7 +432,7 @@ void run_hybrid_worker(
                 if (calculate_y) {
                     pp_y = bchaves::core::mod_sub(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(Gn[i].x, pp_x, bchaves::core::kFieldPrime), _s), Gn[i].y, bchaves::core::kFieldPrime);
                 }
-                push_point(pp_x, pp_y, 512 + i + 1);
+                push_point(pp_x, pp_y, static_cast<uint32_t>(kHalfBatch + i + 1));
 
                 // pn = startP - Gn[i]
                 dyn = bchaves::core::mod_sub(bchaves::core::kFieldPrime, Gn[i].y, bchaves::core::kFieldPrime);
@@ -434,11 +444,11 @@ void run_hybrid_worker(
                 if (calculate_y) {
                     pn_y = bchaves::core::mod_add(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(Gn[i].x, pn_x, bchaves::core::kFieldPrime), _s), Gn[i].y, bchaves::core::kFieldPrime);
                 }
-                push_point(pn_x, pn_y, 512 - i - 1);
+                push_point(pn_x, pn_y, static_cast<uint32_t>(kHalfBatch - i - 1));
             }
 
             {
-                int i = 511;
+                const size_t i = kHalfBatch - 1;
                 bchaves::core::BigInt dyn = bchaves::core::mod_sub(bchaves::core::kFieldPrime, Gn[i].y, bchaves::core::kFieldPrime);
                 dyn = bchaves::core::mod_sub(dyn, startP.y, bchaves::core::kFieldPrime);
                 bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dyn, dx[i]);
@@ -458,9 +468,16 @@ void run_hybrid_worker(
 
             if (found.load(std::memory_order_relaxed) || interrupt) break;
 
-            {
+            if (dx[kHalfBatch].is_zero()) {
+                const auto next_p = bchaves::core::secp256k1_add(startP, _2Gn);
+                if (next_p.infinity) {
+                    startP = bchaves::core::secp256k1_multiply(cur_key + batch_step + bchaves::core::BigInt(kHalfBatch));
+                } else {
+                    startP = next_p;
+                }
+            } else {
                 bchaves::core::BigInt dy = bchaves::core::mod_sub(_2Gn.y, startP.y, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dy, dx[512]);
+                bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dy, dx[kHalfBatch]);
                 bchaves::core::BigInt _p = bchaves::core::mod_square_k1(_s);
                 bchaves::core::BigInt next_x = bchaves::core::mod_sub(bchaves::core::mod_sub(_p, startP.x, bchaves::core::kFieldPrime), _2Gn.x, bchaves::core::kFieldPrime);
                 bchaves::core::BigInt next_y = bchaves::core::mod_sub(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(_2Gn.x, next_x, bchaves::core::kFieldPrime), _s), _2Gn.y, bchaves::core::kFieldPrime);
@@ -477,7 +494,7 @@ void run_hybrid_worker(
             total_checks_processed.fetch_add(static_cast<uint64_t>(valid_offsets_limit) * mult, std::memory_order_relaxed);
         }
 
-        if (done >= chunk_key_count && tid < g_active_chunks.size()) {
+        if (done >= chunk_key_count && tid < g_active_chunks_size) {
             g_active_chunks[tid].store(kNoActiveHybridChunk, std::memory_order_release);
         }
     }
@@ -499,6 +516,7 @@ int run_address(const bchaves::system::AddressOptions& options) {
         return 0;
     }
 
+    g_interrupt_requested = 0;
     std::signal(SIGINT, handle_signal);
 
     std::string backend_error;
@@ -520,6 +538,8 @@ int run_address(const bchaves::system::AddressOptions& options) {
     auto started = std::chrono::steady_clock::now();
     std::atomic<uint64_t> total_processed{0};
     std::atomic<uint64_t> total_checks_processed{0};
+    uint64_t resumed_processed_base = 0;
+    uint64_t resumed_checks_base = 0;
     std::atomic<bool> found{false};
     bchaves::core::DerivedKeyInfo found_key;
     std::mutex found_mutex;
@@ -566,6 +586,9 @@ int run_address(const bchaves::system::AddressOptions& options) {
                 std::string err;
                 if (bchaves::system::load_checkpoint(ckp_path, checkpoint, err)) {
                     if (checkpoint.algorithm == "address-hybrid"
+                        && checkpoint.type == options.type
+                        && checkpoint.range_start == bchaves::core::to_bytes32(start)
+                        && checkpoint.range_end == bchaves::core::to_bytes32(end)
                         && checkpoint.hybrid_chunk_size   == g_hybrid_chunk_size
                         && checkpoint.hybrid_total_chunks == g_hybrid_total_chunks) {
                         
@@ -575,6 +598,8 @@ int run_address(const bchaves::system::AddressOptions& options) {
                         g_chunk_counter.store(checkpoint.hybrid_chunk_counter);
                         total_processed = checkpoint.progress_primary;
                         total_checks_processed = checkpoint.progress_secondary;
+                        resumed_processed_base = checkpoint.progress_primary;
+                        resumed_checks_base = checkpoint.progress_secondary;
                         resuming = true;
                         std::cout << "[+] Checkpoint detectado. Retomando progresso...\n";
                         std::cout << "    Progresso: " << checkpoint.hybrid_chunk_counter
@@ -583,12 +608,12 @@ int run_address(const bchaves::system::AddressOptions& options) {
                     } else {
                         std::cerr << "\n[!] ERRO CRÍTICO DE CHECKPOINT [!]\n";
                         std::cerr << "O arquivo de checkpoint existente foi criado com parâmetros incompatíveis.\n";
-                        std::cerr << "Você provavelmente alterou o valor de '-k' ou o Modo de Busca (-R).\n";
+                        std::cerr << "Você provavelmente alterou '-k', range, tipo (-l) ou o Modo de Busca (-R).\n";
                         std::cerr << "No modo Híbrido, o mapa de progresso não pode ser traduzido.\n";
                         std::cerr << "Para proteger seu progresso anterior, a execução foi ABORTADA.\n";
                         std::cerr << "-> Use os mesmos parâmetros originais para continuar,\n";
                         std::cerr << "-> OU apague o arquivo '" << ckp_path << "' para recomeçar do zero.\n\n";
-                        exit(1);
+                        return 1;
                     }
                 } else {
                     std::cerr << "[!] Falha ao ler checkpoint: " << err << "\n";
@@ -599,7 +624,7 @@ int run_address(const bchaves::system::AddressOptions& options) {
             g_chunk_step = find_coprime_step(g_hybrid_total_chunks);
             g_chunk_counter.store(0);
         }
-        reset_active_hybrid_chunks();
+        reset_active_hybrid_chunks(num_threads);
         std::cout << "[+] Hybrid: chunk=" << g_hybrid_chunk_size
                   << " total=" << g_hybrid_total_chunks
                   << " step=" << g_chunk_step << "\n";
@@ -612,17 +637,20 @@ int run_address(const bchaves::system::AddressOptions& options) {
                     checkpoint.algorithm == "address-sequential" &&
                     checkpoint.mode == bchaves::system::SearchMode::sequential &&
                     checkpoint.type == options.type &&
+                    checkpoint.range_start == bchaves::core::to_bytes32(start) &&
+                    checkpoint.range_end == bchaves::core::to_bytes32(end) &&
                     checkpoint.threads == num_threads &&
                     checkpoint.batch_size == tune.batch_size &&
                     checkpoint.worker_currents.size() == num_threads;
                 if (!compatible) {
                     std::cerr << "\n[!] ERRO CRITICO DE CHECKPOINT [!]\n";
                     std::cerr << "O checkpoint sequencial existente nao e compativel com a retomada exata.\n";
-                    std::cerr << "Verifique modo, tipo, threads, batch ou remova o arquivo '"
+                    std::cerr << "Verifique modo, tipo, range, threads, batch ou remova o arquivo '"
                               << sequential_checkpoint_path.string() << "' para reiniciar.\n\n";
                     return 1;
                 }
                 total_processed = checkpoint.progress_primary;
+                resumed_processed_base = checkpoint.progress_primary;
                 std::cout << "[+] Checkpoint sequencial detectado. Retomando estados exatos por thread.\n";
                 std::cout << "    Progresso: " << total_processed.load() << " chaves processadas\n";
             } else {
@@ -695,12 +723,17 @@ int run_address(const bchaves::system::AddressOptions& options) {
                     
                     bchaves::core::PointJacobian temp_p = p_jac;
                     bchaves::core::BigInt temp_key = current;
+                    bool exhausted = false;
                     size_t valid_batch_size = 0;
-                    for (; valid_batch_size < kBatchSize && temp_key <= end; ++valid_batch_size) {
+                    for (; valid_batch_size < kBatchSize && !exhausted && temp_key <= end; ++valid_batch_size) {
                         batch_p[valid_batch_size] = temp_p;
                         batch_keys[valid_batch_size] = temp_key;
                         temp_p = bchaves::core::add_points_mixed(temp_p, step_g);
-                        temp_key += step_g_key;
+                        if ((end - temp_key) < step_g_key) {
+                            exhausted = true;
+                        } else {
+                            temp_key += step_g_key;
+                        }
                     }
                     if (valid_batch_size == 0) {
                         break;
@@ -768,6 +801,14 @@ int run_address(const bchaves::system::AddressOptions& options) {
                     
                     total_processed += valid_batch_size;
                     p_jac = temp_p;
+                    if (exhausted) {
+                        current = end + bchaves::core::BigInt(1);
+                        {
+                            std::lock_guard<std::mutex> lock(worker_state.mutex);
+                            worker_state.next_key = current;
+                        }
+                        break;
+                    }
                     current = temp_key;
                     {
                         std::lock_guard<std::mutex> lock(worker_state.mutex);
@@ -785,14 +826,23 @@ int run_address(const bchaves::system::AddressOptions& options) {
     auto last_stats = started;
     auto last_checkpoint = started;
 
-    while (!found.load() && !g_interrupt_requested) {
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+    while (!found.load(std::memory_order_acquire) &&
+           active_workers.load(std::memory_order_relaxed) > 0 &&
+           !g_interrupt_requested) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (found.load(std::memory_order_acquire) ||
+            active_workers.load(std::memory_order_relaxed) == 0 ||
+            g_interrupt_requested) {
+            break;
+        }
         auto now = std::chrono::steady_clock::now();
         
         if (now - last_stats >= std::chrono::seconds(10)) {
             auto elapsed_sec = std::chrono::duration_cast<std::chrono::seconds>(now - started).count();
-            const double key_rate = static_cast<double>(total_processed.load()) / std::max<double>(1.0, (double)elapsed_sec);
-            const double check_rate = static_cast<double>(total_checks_processed.load()) / std::max<double>(1.0, (double)elapsed_sec);
+            const uint64_t session_keys = total_processed.load() - resumed_processed_base;
+            const uint64_t session_checks = total_checks_processed.load() - resumed_checks_base;
+            const double key_rate = static_cast<double>(session_keys) / std::max<double>(1.0, (double)elapsed_sec);
+            const double check_rate = static_cast<double>(session_checks) / std::max<double>(1.0, (double)elapsed_sec);
             
             if (options.mode == bchaves::system::SearchMode::hybrid) {
                 const uint64_t done = std::min(g_chunk_counter.load(std::memory_order_relaxed), g_hybrid_total_chunks);

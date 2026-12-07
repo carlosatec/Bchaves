@@ -12,7 +12,9 @@
 #include "core/hash.hpp"
 #include "system/hardware.hpp"
 
+#include <cctype>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <iomanip>
 
@@ -52,6 +54,31 @@ SearchType parse_type(const std::string& value) {
     throw std::runtime_error("Tipo de busca invalido: " + value);
 }
 
+std::uint64_t parse_uint64_strict(const std::string& raw, const std::string& option) {
+    if (raw.empty()) {
+        throw std::runtime_error("Valor inteiro invalido para " + option + ": " + raw);
+    }
+    for (unsigned char ch : raw) {
+        if (!std::isdigit(ch)) {
+            throw std::runtime_error("Valor inteiro invalido para " + option + ": " + raw);
+        }
+    }
+    std::size_t pos = 0;
+    const unsigned long long val = std::stoull(raw, &pos, 10);
+    if (pos != raw.size()) {
+        throw std::runtime_error("Valor inteiro invalido para " + option + ": " + raw);
+    }
+    return static_cast<std::uint64_t>(val);
+}
+
+std::uint32_t parse_uint32_strict(const std::string& raw, const std::string& option) {
+    const std::uint64_t val = parse_uint64_strict(raw, option);
+    if (val > std::numeric_limits<std::uint32_t>::max()) {
+        throw std::runtime_error("Valor excede limite 32-bit para " + option + ": " + raw);
+    }
+    return static_cast<std::uint32_t>(val);
+}
+
 std::string require_value(int argc, char** argv, int& index, const std::string& option) {
     if (index + 1 >= argc) {
         throw std::runtime_error("Opcao requer valor: " + option);
@@ -63,7 +90,7 @@ std::string require_value(int argc, char** argv, int& index, const std::string& 
 void parse_common_flag(const std::string& arg, int argc, char** argv, int& index, CommonOptions& options, bool& handled) {
     handled = true;
     if (arg == "-t") {
-        options.threads = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, index, arg)));
+        options.threads = parse_uint32_strict(require_value(argc, argv, index, arg), arg);
     } else if (arg == "-A" || arg == "--auto-tune") {
         options.auto_tune = parse_profile(require_value(argc, argv, index, arg));
     } else if (arg == "-c" || arg == "--checkpoint") {
@@ -71,7 +98,10 @@ void parse_common_flag(const std::string& arg, int argc, char** argv, int& index
     } else if (arg == "--no-checkpoint") {
         options.checkpoint_enabled = false;
     } else if (arg == "--checkpoint-interval") {
-        options.checkpoint_interval_seconds = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, index, arg)));
+        options.checkpoint_interval_seconds = parse_uint32_strict(require_value(argc, argv, index, arg), arg);
+        if (options.checkpoint_interval_seconds == 0u) {
+            throw std::runtime_error("Intervalo de checkpoint deve ser >= 1 segundo");
+        }
     } else if (arg == "--benchmark") {
         options.benchmark = true;
         options.checkpoint_enabled = false;
@@ -79,15 +109,27 @@ void parse_common_flag(const std::string& arg, int argc, char** argv, int& index
         options.secp256k1_backend = parse_secp256k1_backend(require_value(argc, argv, index, arg));
     } else if (arg == "--max-ram") {
         std::string val = require_value(argc, argv, index, arg);
-        if (!val.empty()) {
-            char suffix = std::toupper(static_cast<unsigned char>(val.back()));
-            if (suffix == 'G') {
-                options.max_ram_mb = std::stoull(val.substr(0, val.size() - 1)) * 1024;
-            } else if (suffix == 'M') {
-                options.max_ram_mb = std::stoull(val.substr(0, val.size() - 1));
-            } else {
-                options.max_ram_mb = std::stoull(val);
+        if (val.empty()) {
+            throw std::runtime_error("Valor invalido para --max-ram: vazio");
+        }
+        std::string upper = val;
+        for (char& c : upper) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        auto mul_1024_checked = [&](std::uint64_t gb) -> std::uint64_t {
+            if (gb > std::numeric_limits<std::uint64_t>::max() / 1024ULL) {
+                throw std::runtime_error("Valor excede limite para --max-ram: " + val);
             }
+            return gb * 1024ULL;
+        };
+        if (upper.size() > 2 && upper.substr(upper.size() - 2) == "GB") {
+            options.max_ram_mb = mul_1024_checked(parse_uint64_strict(upper.substr(0, upper.size() - 2), arg));
+        } else if (upper.size() > 2 && upper.substr(upper.size() - 2) == "MB") {
+            options.max_ram_mb = parse_uint64_strict(upper.substr(0, upper.size() - 2), arg);
+        } else if (upper.back() == 'G') {
+            options.max_ram_mb = mul_1024_checked(parse_uint64_strict(upper.substr(0, upper.size() - 1), arg));
+        } else if (upper.back() == 'M') {
+            options.max_ram_mb = parse_uint64_strict(upper.substr(0, upper.size() - 1), arg);
+        } else {
+            options.max_ram_mb = parse_uint64_strict(upper, arg);
         }
     } else if (arg == "--list-hardware") {
         HardwareInfo hw = detect_hardware();
@@ -113,7 +155,7 @@ void parse_common_flag(const std::string& arg, int argc, char** argv, int& index
         if (hw.features & cpu_neon) std::cout << ", NEON";
         std::cout << "\n";
         
-        std::cout << "    ISA Level: " << hw.isa_level << " (" << hw.isa_level << "-bit)\n";
+        std::cout << "    ISA Level: " << hw.isa_level << "\n";
         std::cout << "    NUMA: " << (hw.is_numa ? "Enabled" : "Disabled") << "\n";
         
         // Show recommended tuning
@@ -164,9 +206,9 @@ bool parse_address_cli(int argc, char** argv, AddressOptions& options, std::stri
             } else if (arg == "-l") {
                 options.type = parse_type(require_value(argc, argv, i, arg));
             } else if (arg == "-b") {
-                options.bits = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.bits = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
             } else if (arg == "-k") {
-                options.chunk_k = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.chunk_k = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
             } else if (arg == "--no-endo") {
                 options.endomorphism = false;
             } else if (!arg.empty() && arg[0] != '-') {
@@ -175,17 +217,19 @@ bool parse_address_cli(int argc, char** argv, AddressOptions& options, std::stri
                 throw std::runtime_error("Opcao invalida: " + arg);
             }
         }
-        if (options.bits == 0 || options.bits > 256) {
-            error = "Use -b <bits> (1-256)";
-            return false;
-        }
-        if (options.mode == SearchMode::backward || options.mode == SearchMode::both) {
-            error = "Modos backward/both ainda nao estao disponiveis no address. Use sequential ou hybrid.";
-            return false;
-        }
-        if (options.mode == SearchMode::hybrid && options.chunk_k == 0) {
-            error = "Modo hybrid requer -k <multiplicador> (ex: -k 1024 = 1M chaves/chunk)";
-            return false;
+        if (!options.help) {
+            if (options.bits == 0 || options.bits > 256) {
+                error = "Use -b <bits> (1-256)";
+                return false;
+            }
+            if (options.mode == SearchMode::backward || options.mode == SearchMode::both) {
+                error = "Modos backward/both ainda nao estao disponiveis no address. Use sequential ou hybrid.";
+                return false;
+            }
+            if (options.mode == SearchMode::hybrid && options.chunk_k == 0) {
+                error = "Modo hybrid requer -k <multiplicador> (ex: -k 1024 = 1M chaves/chunk)";
+                return false;
+            }
         }
     } catch (const std::exception& ex) {
         error = ex.what();
@@ -202,9 +246,9 @@ bool parse_bsgs_cli(int argc, char** argv, BsgsOptions& options, std::string& er
             parse_common_flag(arg, argc, argv, i, options, handled);
             if (handled) continue;
             if (arg == "-b") {
-                options.bits = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.bits = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
             } else if (arg == "-k") {
-                options.table_k = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.table_k = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
             } else if (arg == "-l") {
                 options.type = parse_type(require_value(argc, argv, i, arg));
             } else if (!arg.empty() && arg[0] != '-') {
@@ -234,16 +278,16 @@ bool parse_kangaroo_cli(int argc, char** argv, KangarooOptions& options, std::st
             if (arg == "-r") {
                 options.range = require_value(argc, argv, i, arg);
             } else if (arg == "-b") {
-                uint32_t bits = static_cast<std::uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                uint32_t bits = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
                 options.range = "bits:" + std::to_string(bits);
             } else if (arg == "--no-load") {
                 options.no_load = true;
             } else if (arg == "--wild") {
-                options.wild_ratio = static_cast<uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.wild_ratio = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
                 if (options.wild_ratio > 100) options.wild_ratio = 100;
                 options.tame_ratio = 100 - options.wild_ratio;
             } else if (arg == "--tame") {
-                options.tame_ratio = static_cast<uint32_t>(std::stoul(require_value(argc, argv, i, arg)));
+                options.tame_ratio = parse_uint32_strict(require_value(argc, argv, i, arg), arg);
                 if (options.tame_ratio > 100) options.tame_ratio = 100;
                 options.wild_ratio = 100 - options.tame_ratio;
             } else if (arg == "--trap-dir") {
@@ -259,7 +303,7 @@ bool parse_kangaroo_cli(int argc, char** argv, KangarooOptions& options, std::st
             return false;
         }
         if (!options.help && options.range.rfind("bits:", 0) == 0) {
-            const std::uint32_t bits = static_cast<std::uint32_t>(std::stoul(options.range.substr(5)));
+            const std::uint32_t bits = parse_uint32_strict(options.range.substr(5), "-r");
             if (bits == 0 || bits > 256) {
                 error = "Bit range invalido (Kangaroo): use valor entre 1 e 256";
                 return false;

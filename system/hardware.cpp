@@ -10,10 +10,14 @@
 #include "system/hardware.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <set>
 #include <thread>
 #include <fstream>
 #include <sstream>
 #include <cctype>
+#include <utility>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -26,6 +30,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
+#include <mach/mach.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
 #endif
@@ -150,15 +155,18 @@ std::string parse_cpu_family(const std::string& brand) {
     if (lower.find("core i5") != std::string::npos) return "Core i5";
     if (lower.find("core i3") != std::string::npos) return "Core i3";
     if (lower.find("xeon") != std::string::npos) return "Xeon";
-    if (lower.find("ryzen 7") != std::string::npos || lower.find("ryzen 9") != std::string::npos) return "Ryzen 7";
+    if (lower.find("ryzen 9") != std::string::npos) return "Ryzen 9";
+    if (lower.find("ryzen 7") != std::string::npos) return "Ryzen 7";
     if (lower.find("ryzen 5") != std::string::npos) return "Ryzen 5";
     if (lower.find("ryzen 3") != std::string::npos) return "Ryzen 3";
     if (lower.find("cortex-a") != std::string::npos) {
-        // Extract A7x or A5x
         std::size_t pos = lower.find("cortex-a");
-        if (pos != std::string::npos && pos + 9 < lower.size()) {
-            std::string num = lower.substr(pos + 9, 2);
+        if (pos != std::string::npos && pos + 8 < lower.size()) {
+            std::string num = lower.substr(pos + 8, 2);
             if (std::isdigit(static_cast<unsigned char>(num[0]))) {
+                if (num.size() == 2 && !std::isdigit(static_cast<unsigned char>(num[1]))) {
+                    num.pop_back();
+                }
                 return "Cortex-A" + num;
             }
         }
@@ -195,65 +203,58 @@ std::string parse_cpu_model(const std::string& brand) {
     return result.empty() ? "Unknown" : result;
 }
 
+#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+static std::uint64_t read_xcr0() {
+    std::uint32_t eax = 0, edx = 0;
+    asm volatile("xgetbv" : "=a"(eax), "=d"(edx) : "c"(0));
+    return (static_cast<std::uint64_t>(edx) << 32) | eax;
+}
+#endif
+
 std::uint32_t detect_cpu_features() {
     std::uint32_t features = cpu_none;
 #if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
     int regs[4] = {0, 0, 0, 0};
     __cpuidex(regs, 1, 0);
-    if (regs[2] & (1 << 9)) {
-        features |= cpu_ssse3;
-    }
-    if (regs[2] & (1 << 19)) {
-        features |= cpu_sse4;
-    }
-    if (regs[2] & (1 << 28)) {
-        features |= cpu_avx;
-    }
+    if (regs[2] & (1 << 9)) features |= cpu_ssse3;
+    if ((regs[2] & (1 << 19)) && (regs[2] & (1 << 20))) features |= cpu_sse4;
+    else if (regs[2] & (1 << 19)) features |= cpu_sse4;
+    const bool osxsave = (regs[2] & (1 << 27)) != 0;
+    const std::uint64_t xcr0 = osxsave ? _xgetbv(0) : 0;
+    const bool avx_os_ok = osxsave && ((xcr0 & 0x6u) == 0x6u);
+    const bool avx512_os_ok = osxsave && ((xcr0 & 0xE6u) == 0xE6u);
+    if ((regs[2] & (1 << 28)) && avx_os_ok) features |= cpu_avx;
+
     __cpuidex(regs, 7, 0);
-    if (regs[1] & (1 << 5)) {
-        features |= cpu_avx2;
-    }
-    if (regs[1] & (1 << 16)) {
+    if ((regs[1] & (1 << 5)) && avx_os_ok) features |= cpu_avx2;
+    if ((regs[1] & (1 << 16)) && (regs[1] & (1 << 30)) && (regs[1] & (1 << 31)) && avx512_os_ok) {
         features |= cpu_avx512;
     }
-    if (regs[1] & (1 << 29)) {
-        features |= cpu_sha_ni;
-    }
-    if (regs[1] & (1 << 8)) {
-        features |= cpu_bmi2;
-    }
+    if (regs[1] & (1 << 29)) features |= cpu_sha_ni;
+    if (regs[1] & (1 << 8)) features |= cpu_bmi2;
 #elif defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-    unsigned int eax = 0;
-    unsigned int ebx = 0;
-    unsigned int ecx = 0;
-    unsigned int edx = 0;
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    bool avx_os_ok = false;
+    bool avx512_os_ok = false;
     if (__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
-        if (ecx & bit_SSSE3) {
-            features |= cpu_ssse3;
-        }
-        if (ecx & bit_SSE4_1) {
-            features |= cpu_sse4;
-        }
-        if (ecx & bit_AVX) {
-            features |= cpu_avx;
-        }
+        if (ecx & bit_SSSE3) features |= cpu_ssse3;
+        if (ecx & bit_SSE4_1) features |= cpu_sse4;
+        const bool osxsave = (ecx & (1u << 27)) != 0;
+        const std::uint64_t xcr0 = osxsave ? read_xcr0() : 0;
+        avx_os_ok = osxsave && ((xcr0 & 0x6u) == 0x6u);
+        avx512_os_ok = osxsave && ((xcr0 & 0xE6u) == 0xE6u);
+        if ((ecx & bit_AVX) && avx_os_ok) features |= cpu_avx;
     }
     if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
-        if (ebx & bit_AVX2) {
-            features |= cpu_avx2;
-        }
-        if (ebx & bit_AVX512F) {
+        if ((ebx & bit_AVX2) && avx_os_ok) features |= cpu_avx2;
+        if ((ebx & bit_AVX512F) && (ebx & (1u << 30)) && (ebx & (1u << 31)) && avx512_os_ok) {
             features |= cpu_avx512;
         }
 #ifdef bit_SHA
-        if (ebx & bit_SHA) {
-            features |= cpu_sha_ni;
-        }
+        if (ebx & bit_SHA) features |= cpu_sha_ni;
 #endif
 #ifdef bit_BMI2
-        if (ebx & bit_BMI2) {
-            features |= cpu_bmi2;
-        }
+        if (ebx & bit_BMI2) features |= cpu_bmi2;
 #endif
     }
 #elif defined(__aarch64__) && defined(__linux__)
@@ -297,51 +298,96 @@ std::string detect_isa_level(std::uint32_t features) {
     return "None";
 }
 
-std::pair<std::uint32_t, std::uint32_t> detect_cache_sizes() {
-    std::uint32_t l1 = 32 * 1024;  // Default 32KB
-    std::uint32_t l2 = 256 * 1024; // Default 256KB
 #if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-    unsigned int eax, ebx, ecx, edx;
-    // CPUID Leaf 4: Deterministic Cache Parameters
-    // EAX=4, ECX=0 for L1 data cache
-    if (__get_cpuid_count(4, 0, &eax, &ebx, &ecx, &edx)) {
-        if ((eax & 0x1F) == 1) {  // L1 data cache
-            unsigned int ways = ((ebx >> 22) & 0x3FF) + 1;
-            unsigned int partitions = ((ebx >> 12) & 0x3FF) + 1;
-            unsigned int line_size = (ebx & 0xFFF) + 1;
-            unsigned int sets = ecx + 1;
-            l1 = ways * partitions * line_size * sets;
+void query_cpuid_caches(unsigned int leaf, std::uint32_t& l1, std::uint32_t& l2, std::uint32_t& l3,
+                        bool& got_l1, bool& got_l2, bool& got_l3) {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    for (unsigned int sub = 0; sub < 16; ++sub) {
+        if (!__get_cpuid_count(leaf, sub, &eax, &ebx, &ecx, &edx)) break;
+        const unsigned int cache_type = eax & 0x1Fu;
+        if (cache_type == 0u) break;
+        const unsigned int cache_level = (eax >> 5) & 0x7u;
+        const unsigned int ways = ((ebx >> 22) & 0x3FFu) + 1u;
+        const unsigned int partitions = ((ebx >> 12) & 0x3FFu) + 1u;
+        const unsigned int line_size = (ebx & 0xFFFu) + 1u;
+        const unsigned int sets = ecx + 1u;
+        const std::uint64_t sz64 = static_cast<std::uint64_t>(ways) * partitions * line_size * sets;
+        const std::uint32_t sz = sz64 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<std::uint32_t>(sz64);
+        if (cache_level == 1u && (cache_type == 1u || cache_type == 3u) && !got_l1) {
+            l1 = sz; got_l1 = true;
+        } else if (cache_level == 2u && !got_l2) {
+            l2 = sz; got_l2 = true;
+        } else if (cache_level == 3u && !got_l3) {
+            l3 = sz; got_l3 = true;
         }
     }
-    // CPUID Leaf 4, ECX=1 for L2 cache
-    if (__get_cpuid_count(4, 1, &eax, &ebx, &ecx, &edx)) {
-        if ((eax & 0x1F) == 2) {  // L2 cache
-            unsigned int ways = ((ebx >> 22) & 0x3FF) + 1;
-            unsigned int partitions = ((ebx >> 12) & 0x3FF) + 1;
-            unsigned int line_size = (ebx & 0xFFF) + 1;
-            unsigned int sets = ecx + 1;
-            l2 = ways * partitions * line_size * sets;
+}
+#endif
+
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+void query_cpuid_caches_msvc(int leaf, std::uint32_t& l1, std::uint32_t& l2, std::uint32_t& l3,
+                             bool& got_l1, bool& got_l2, bool& got_l3) {
+    for (int sub = 0; sub < 16; ++sub) {
+        int regs[4] = {0, 0, 0, 0};
+        __cpuidex(regs, leaf, sub);
+        const unsigned int eax = static_cast<unsigned int>(regs[0]);
+        const unsigned int ebx = static_cast<unsigned int>(regs[1]);
+        const unsigned int ecx = static_cast<unsigned int>(regs[2]);
+        const unsigned int cache_type = eax & 0x1Fu;
+        if (cache_type == 0u) break;
+        const unsigned int cache_level = (eax >> 5) & 0x7u;
+        const unsigned int ways = ((ebx >> 22) & 0x3FFu) + 1u;
+        const unsigned int partitions = ((ebx >> 12) & 0x3FFu) + 1u;
+        const unsigned int line_size = (ebx & 0xFFFu) + 1u;
+        const unsigned int sets = ecx + 1u;
+        const std::uint64_t sz64 = static_cast<std::uint64_t>(ways) * partitions * line_size * sets;
+        const std::uint32_t sz = sz64 > 0xFFFFFFFFULL ? 0xFFFFFFFFu : static_cast<std::uint32_t>(sz64);
+        if (cache_level == 1u && (cache_type == 1u || cache_type == 3u) && !got_l1) {
+            l1 = sz; got_l1 = true;
+        } else if (cache_level == 2u && !got_l2) {
+            l2 = sz; got_l2 = true;
+        } else if (cache_level == 3u && !got_l3) {
+            l3 = sz; got_l3 = true;
+        }
+    }
+}
+#endif
+
+void detect_all_caches(std::uint32_t& l1, std::uint32_t& l2, std::uint32_t& l3) {
+    l1 = 32 * 1024;
+    l2 = 256 * 1024;
+    l3 = 8 * 1024 * 1024;
+#if defined(_MSC_VER) && (defined(_M_IX86) || defined(_M_X64))
+    bool got_l1 = false, got_l2 = false, got_l3 = false;
+    query_cpuid_caches_msvc(4, l1, l2, l3, got_l1, got_l2, got_l3);
+    if (!got_l1 || !got_l2 || !got_l3) {
+        int regs[4] = {0, 0, 0, 0};
+        __cpuid(regs, static_cast<int>(0x80000000u));
+        if (static_cast<unsigned int>(regs[0]) >= 0x8000001Du) {
+            query_cpuid_caches_msvc(static_cast<int>(0x8000001Du), l1, l2, l3, got_l1, got_l2, got_l3);
+        }
+    }
+#elif defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
+    bool got_l1 = false, got_l2 = false, got_l3 = false;
+    query_cpuid_caches(4u, l1, l2, l3, got_l1, got_l2, got_l3);
+    if (!got_l1 || !got_l2 || !got_l3) {
+        unsigned int max_ext = __get_cpuid_max(0x80000000u, nullptr);
+        if (max_ext >= 0x8000001Du) {
+            query_cpuid_caches(0x8000001Du, l1, l2, l3, got_l1, got_l2, got_l3);
         }
     }
 #endif
+}
+
+std::pair<std::uint32_t, std::uint32_t> detect_cache_sizes() {
+    std::uint32_t l1 = 0, l2 = 0, l3 = 0;
+    detect_all_caches(l1, l2, l3);
     return {l1, l2};
 }
 
 std::uint32_t detect_l3_cache() {
-    std::uint32_t l3 = 8 * 1024 * 1024; // Default 8MB
-#if defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
-    unsigned int eax, ebx, ecx, edx;
-    // CPUID Leaf 4, ECX=3 for L3 cache
-    if (__get_cpuid_count(4, 3, &eax, &ebx, &ecx, &edx)) {
-        if ((eax & 0x1F) == 3) {  // L3 cache
-            unsigned int ways = ((ebx >> 22) & 0x3FF) + 1;
-            unsigned int partitions = ((ebx >> 12) & 0x3FF) + 1;
-            unsigned int line_size = (ebx & 0xFFF) + 1;
-            unsigned int sets = ecx + 1;
-            l3 = ways * partitions * line_size * sets;
-        }
-    }
-#endif
+    std::uint32_t l1 = 0, l2 = 0, l3 = 0;
+    detect_all_caches(l1, l2, l3);
     return l3;
 }
 
@@ -373,41 +419,45 @@ std::uint32_t detect_physical_cores() {
         delete[] reinterpret_cast<char*>(buffer);  // Always delete
     }
 #elif defined(__linux__)
-    // Read from /proc/cpuinfo to get physical id mapping
     std::ifstream cpuinfo("/proc/cpuinfo");
     if (cpuinfo.is_open()) {
         std::string line;
-        std::uint32_t max_physical_id = 0;
-        std::uint32_t max_core_id = 0;
+        std::set<std::pair<std::uint32_t, std::uint32_t>> unique_cores;
+        std::uint32_t cur_phys = 0;
+        std::uint32_t cur_core = 0;
+        bool has_phys = false;
+        bool has_core = false;
         while (std::getline(cpuinfo, line)) {
+            if (line.empty()) {
+                if (has_phys || has_core) {
+                    unique_cores.emplace(cur_phys, cur_core);
+                    cur_phys = 0; cur_core = 0;
+                    has_phys = false; has_core = false;
+                }
+                continue;
+            }
             if (line.rfind("physical id", 0) == 0) {
                 std::size_t colon = line.find(':');
                 if (colon != std::string::npos) {
                     try {
-                        std::string val = line.substr(colon + 1);
-                        std::uint32_t id = static_cast<std::uint32_t>(std::stoul(val));
-                        max_physical_id = std::max(max_physical_id, id);
+                        cur_phys = static_cast<std::uint32_t>(std::stoul(line.substr(colon + 1)));
+                        has_phys = true;
                     } catch (...) {}
                 }
-            }
-            if (line.rfind("core id", 0) == 0) {
+            } else if (line.rfind("core id", 0) == 0) {
                 std::size_t colon = line.find(':');
                 if (colon != std::string::npos) {
                     try {
-                        std::string val = line.substr(colon + 1);
-                        std::uint32_t id = static_cast<std::uint32_t>(std::stoul(val));
-                        max_core_id = std::max(max_core_id, id);
+                        cur_core = static_cast<std::uint32_t>(std::stoul(line.substr(colon + 1)));
+                        has_core = true;
                     } catch (...) {}
                 }
             }
         }
-        if (max_physical_id > 0) {
-            physical = max_physical_id + 1;
-        } else if (max_core_id > 0) {
-            physical = max_core_id + 1;
-        } else {
-            physical = logical;
+        if (has_phys || has_core) {
+            unique_cores.emplace(cur_phys, cur_core);
         }
+        physical = unique_cores.empty() ? logical : static_cast<std::uint32_t>(unique_cores.size());
     }
 #else
     physical = logical;
@@ -439,13 +489,11 @@ std::uint32_t detect_numa_nodes() {
         nodes = highestNode + 1;
     }
 #elif defined(__linux__)
-    // Check /sys/devices/system/node/
-    struct stat st;
-    for (char c = '0'; c <= '9'; ++c) {
-        std::string path = "/sys/devices/system/node/node";
-        path += c;
+    struct stat st {};
+    for (std::uint32_t i = 0; i < 256u; ++i) {
+        std::string path = "/sys/devices/system/node/node" + std::to_string(i);
         if (stat(path.c_str(), &st) == 0) {
-            nodes = c - '0' + 1;
+            nodes = i + 1u;
         } else {
             break;
         }
@@ -518,11 +566,8 @@ std::uint64_t get_linux_cgroup_limit() {
     // Cgroup v1
     std::ifstream v1("/sys/fs/cgroup/memory/memory.limit_in_bytes");
     if (v1.is_open()) {
-        try {
-            uint64_t limit;
-            v1 >> limit;
-            if (limit < 0x7FFFFFFFFFFFF000ULL) return limit;
-        } catch(...) {}
+        std::uint64_t limit = 0;
+        if ((v1 >> limit) && limit < 0x7FFFFFFFFFFFF000ULL) return limit;
     }
     return 0;
 }
@@ -556,8 +601,14 @@ std::uint64_t detect_total_ram() {
         }
     }
     uint64_t cgroup = get_linux_cgroup_limit();
-    if (cgroup > 0 && cgroup < total) total = cgroup;
+    if (cgroup > 0 && (total == 0 || cgroup < total)) total = cgroup;
     return total;
+#elif defined(__APPLE__)
+    std::uint64_t memsize = 0;
+    std::size_t sz = sizeof(memsize);
+    if (sysctlbyname("hw.memsize", &memsize, &sz, nullptr, 0) == 0) {
+        return memsize;
+    }
 #endif
     return 0;
 }
@@ -609,6 +660,14 @@ std::uint64_t detect_available_ram() {
     if (available > total) available = total;
 
     return available;
+#elif defined(__APPLE__)
+    vm_statistics64_data_t vmstat{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    vm_size_t page_size = 4096;
+    host_page_size(mach_host_self(), &page_size);
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vmstat), &count) == KERN_SUCCESS) {
+        return static_cast<std::uint64_t>(vmstat.free_count + vmstat.inactive_count) * static_cast<std::uint64_t>(page_size);
+    }
 #endif
     return 0;
 }
@@ -619,8 +678,8 @@ HardwareInfo detect_hardware() {
     HardwareInfo info;
     
     // Detect CPU brand and parse
-    info.cpu_vendor = parse_cpu_vendor(detect_cpu_brand());
-    std::string brand = detect_cpu_brand();
+    const std::string brand = detect_cpu_brand();
+    info.cpu_vendor = parse_cpu_vendor(brand);
     info.cpu_family = parse_cpu_family(brand);
     info.cpu_model = parse_cpu_model(brand);
     
@@ -707,7 +766,7 @@ TuneProfile tune_for(const HardwareInfo& hardware, AutoTuneProfile profile, std:
     switch (profile) {
         case AutoTuneProfile::safe:
             tune.threads = std::max(1u, hardware.num_physical_cores / 2u);
-            if (hardware.is_smt_enabled && hardware.cpu_family.find("AMD") != std::string::npos) {
+            if (hardware.is_smt_enabled && hardware.cpu_vendor == "AuthenticAMD") {
                 tune.threads = std::max(1u, hardware.num_physical_cores / 4u);
             }
             tune.batch_size = base_batch * isa_multiplier;
@@ -751,31 +810,56 @@ TuneProfile tune_for(const HardwareInfo& hardware, AutoTuneProfile profile, std:
 
 bool pin_thread_to_core(std::uint32_t core_id) {
 #if defined(_WIN32)
-    DWORD_PTR mask = 1ULL << core_id;
+    if (core_id >= sizeof(DWORD_PTR) * 8u) return false;
+    DWORD_PTR mask = static_cast<DWORD_PTR>(1) << core_id;
     return SetThreadAffinityMask(GetCurrentThread(), mask) != 0;
 #elif defined(__linux__)
+    if (core_id >= static_cast<std::uint32_t>(CPU_SETSIZE)) return false;
     cpu_set_t cpuset;
     CPU_ZERO(&cpuset);
     CPU_SET(core_id, &cpuset);
     return pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset) == 0;
 #else
+    (void)core_id;
     return false;
 #endif
 }
 
 bool pin_thread_to_node(std::uint32_t node_id) {
 #if defined(_WIN32)
-    GROUP_AFFINITY groupAffinity;
-    memset(&groupAffinity, 0, sizeof(groupAffinity));
-    groupAffinity.Group = static_cast<WORD>(node_id);
-    groupAffinity.Mask = static_cast<KAFFINITY>(-1);
+    GROUP_AFFINITY groupAffinity{};
+    if (!GetNumaNodeProcessorMaskEx(static_cast<USHORT>(node_id), &groupAffinity) || groupAffinity.Mask == 0) {
+        return false;
+    }
     return SetThreadGroupAffinity(GetCurrentThread(), &groupAffinity, nullptr) != 0;
-#elif defined(__linux__) && defined(__NUMA_AVAILABLE__)
-    // Simplification for Linux without linking libnuma: fallback to pinning to cores of that node.
-    // In a real scenario, numa_run_on_node or sched_setaffinity with the node's cpumask is used.
-    // Assuming node_id * cores_per_node is a basic heuristic if no better topology info exists.
-    (void)node_id;
-    return false;
+#elif defined(__linux__)
+    std::ifstream cpulist("/sys/devices/system/node/node" + std::to_string(node_id) + "/cpulist");
+    if (!cpulist.is_open()) return false;
+    std::string spec;
+    std::getline(cpulist, spec);
+    if (spec.empty()) return false;
+    cpu_set_t cpuset;
+    CPU_ZERO(&cpuset);
+    std::stringstream ss(spec);
+    std::string token;
+    bool any = false;
+    while (std::getline(ss, token, ',')) {
+        std::size_t dash = token.find('-');
+        try {
+            if (dash == std::string::npos) {
+                std::uint32_t c = static_cast<std::uint32_t>(std::stoul(token));
+                if (c < static_cast<std::uint32_t>(CPU_SETSIZE)) { CPU_SET(c, &cpuset); any = true; }
+            } else {
+                std::uint32_t a = static_cast<std::uint32_t>(std::stoul(token.substr(0, dash)));
+                std::uint32_t b = static_cast<std::uint32_t>(std::stoul(token.substr(dash + 1)));
+                for (std::uint32_t c = a; c <= b && c < static_cast<std::uint32_t>(CPU_SETSIZE); ++c) {
+                    CPU_SET(c, &cpuset); any = true;
+                }
+            }
+        } catch (...) {}
+    }
+    if (!any) return false;
+    return pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset) == 0;
 #else
     (void)node_id;
     return false;
@@ -813,14 +897,18 @@ void* allocate_huge_pages(std::size_t size_bytes) {
     
     return nullptr;
 #elif defined(_WIN32)
-    // Tentativa 1: MEM_LARGE_PAGES (requer SeLockMemoryPrivilege)
-    void* ptr = VirtualAlloc(nullptr, size_bytes,
-                             MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
-    if (ptr) return ptr;
-    
+    // Tentativa 1: MEM_LARGE_PAGES (requer SeLockMemoryPrivilege e tamanho múltiplo de GetLargePageMinimum())
+    const SIZE_T lp_min = GetLargePageMinimum();
+    if (lp_min > 0 && size_bytes >= 1024u * 1024u) {
+        const SIZE_T lp_aligned = (size_bytes + lp_min - 1) & ~(lp_min - 1);
+        void* ptr = VirtualAlloc(nullptr, lp_aligned,
+                                 MEM_COMMIT | MEM_RESERVE | MEM_LARGE_PAGES, PAGE_READWRITE);
+        if (ptr) return ptr;
+    }
+
     // Tentativa 2: Alocação normal
-    ptr = VirtualAlloc(nullptr, size_bytes,
-                       MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* ptr = VirtualAlloc(nullptr, size_bytes,
+                             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
     return ptr;
 #else
     // Fallback: alocação alinhada padrão

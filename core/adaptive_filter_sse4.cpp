@@ -7,6 +7,7 @@
  * Author:     Carlos
  * License:    MIT (c) 2026
  */
+#if defined(__x86_64__) || defined(__i386__)
 #include <smmintrin.h>
 #include <cstdint>
 #include <cstddef>
@@ -16,7 +17,7 @@ namespace bchaves::core {
 /**
  * @brief Busca SSE4: Compara fingerprint contra 8 slots (2 buckets) em 128 bits.
  */
-__attribute__((target("sse4.2")))
+__attribute__((target("sse4.1")))
 bool lookup_sse4(const uint16_t* buckets, size_t mask, uint16_t fp, size_t i1, size_t i2) {
     (void)mask;
     // Broadcast do fingerprint para 128 bits
@@ -38,7 +39,7 @@ bool lookup_sse4(const uint16_t* buckets, size_t mask, uint16_t fp, size_t i1, s
 /**
  * @brief Busca em lote otimizada para SSE4.
  */
-__attribute__((target("sse4.2")))
+__attribute__((target("sse4.1")))
 void batch_lookup_sse4(const uint16_t* buckets, size_t mask, const uint16_t* fps, const size_t* i1s, const size_t* i2s, bool* results, size_t count) {
     constexpr size_t kPrefetchDist = 8;
 
@@ -57,3 +58,4 @@ void batch_lookup_sse4(const uint16_t* buckets, size_t mask, const uint16_t* fps
 }
 
 } // namespace bchaves::core
+#endif

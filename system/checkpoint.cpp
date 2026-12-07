@@ -62,11 +62,11 @@ void append_string(std::vector<std::uint8_t>& buffer, const std::string& value) 
 }
 
 bool read_string(const std::vector<std::uint8_t>& buffer, std::size_t& offset, std::string& value) {
-    if (offset + 4 > buffer.size()) {
+    if (offset > buffer.size() || buffer.size() - offset < 4u) {
         return false;
     }
     const std::uint32_t length = read_u32(buffer, offset);
-    if (offset + length > buffer.size()) {
+    if (static_cast<std::size_t>(length) > buffer.size() - offset) {
         return false;
     }
     value.assign(reinterpret_cast<const char*>(buffer.data() + offset), length);
@@ -85,12 +85,11 @@ void append_worker_currents(std::vector<std::uint8_t>& buffer,
 bool read_worker_currents(const std::vector<std::uint8_t>& buffer,
                           std::size_t& offset,
                           std::vector<std::array<std::uint8_t, 32>>& worker_currents) {
-    if (offset + 4 > buffer.size()) {
+    if (offset > buffer.size() || buffer.size() - offset < 4u) {
         return false;
     }
     const std::uint32_t count = read_u32(buffer, offset);
-    const std::size_t bytes = static_cast<std::size_t>(count) * 32u;
-    if (offset + bytes > buffer.size()) {
+    if (static_cast<std::size_t>(count) > (buffer.size() - offset) / 32u) {
         return false;
     }
     worker_currents.resize(count);
@@ -204,22 +203,29 @@ bool load_checkpoint(const std::filesystem::path& file, CheckpointState& state, 
         error = "checkpoint truncado ao ler algoritmo";
         return false;
     }
-    if (offset + 16u > payload.size()) {
+    if (offset + 24u > payload.size()) {
         error = "checkpoint truncado ao ler parametros";
         return false;
     }
-    state.mode = static_cast<SearchMode>(read_u32(payload, offset));
-    state.type = static_cast<SearchType>(read_u32(payload, offset));
+    const std::uint32_t raw_mode = read_u32(payload, offset);
+    const std::uint32_t raw_type = read_u32(payload, offset);
+    if (raw_mode > static_cast<std::uint32_t>(SearchMode::hybrid) ||
+        raw_type > static_cast<std::uint32_t>(SearchType::both)) {
+        error = "checkpoint com mode/type invalidos";
+        return false;
+    }
+    state.mode = static_cast<SearchMode>(raw_mode);
+    state.type = static_cast<SearchType>(raw_type);
     state.threads = read_u32(payload, offset);
     state.batch_size = read_u32(payload, offset);
 
     // Validate loaded values to prevent corrupt data issues
-    if (state.threads > 256) {
-        error = "checkpoint com numero invalido de threads (max 256)";
+    if (state.threads == 0 || state.threads > 256) {
+        error = "checkpoint com numero invalido de threads (1..256)";
         return false;
     }
-    if (state.batch_size > 1048576u) {
-        error = "checkpoint com batch_size invalido (max 1048576)";
+    if (state.batch_size == 0 || state.batch_size > 1048576u) {
+        error = "checkpoint com batch_size invalido (1..1048576)";
         return false;
     }
 

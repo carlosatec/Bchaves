@@ -8,13 +8,20 @@
 #include "core/secp256k1.hpp"
 #include "engine/app.hpp"
 
-#include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <sstream>
 #include <string>
+
+#define REQUIRE(cond) do { \
+    if (!(cond)) { \
+        std::cerr << "[FAIL] " << __FILE__ << ":" << __LINE__ << ": " << #cond << "\n"; \
+        std::exit(1); \
+    } \
+} while (0)
 
 using namespace bchaves::core;
 using namespace bchaves::engine;
@@ -37,14 +44,14 @@ BigInt find_odd_y_key_in_range(uint64_t start, uint64_t end) {
             return candidate;
         }
     }
-    assert(false && "no odd-y key found in test range");
+    REQUIRE(false && "no odd-y key found in test range");
     return BigInt(start);
 }
 
 std::filesystem::path write_temp_file(const std::string& name, const std::string& content) {
     auto path = std::filesystem::temp_directory_path() / name;
     std::ofstream out(path, std::ios::trunc);
-    assert(out.is_open());
+    REQUIRE(out.is_open());
     out << content << "\n";
     return path;
 }
@@ -53,7 +60,7 @@ void test_address_sequential_e2e() {
     std::cout << "[*] E2E: address sequential (12-bit, multi-thread)...\n";
     BigInt priv(0x0B43ULL); // 2883 in [2048, 4095], offset mod 4 != 0
     DerivedKeyInfo info{};
-    assert(derive_key_info(priv, info));
+    REQUIRE(derive_key_info(priv, info));
 
     auto target_file = write_temp_file("bchaves_e2e_addr_seq.txt", info.address_compressed);
     AddressOptions opts;
@@ -70,10 +77,10 @@ void test_address_sequential_e2e() {
         CoutCapture cap;
         int rc = run_address(opts);
         captured = cap.buffer.str();
-        assert(rc == 0);
+        REQUIRE(rc == 0);
     }
     std::filesystem::remove(target_file);
-    assert(captured.find(info.wif_compressed) != std::string::npos);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
     std::cout << "  [+] PASSED\n";
 }
 
@@ -81,7 +88,7 @@ void test_address_hybrid_uncompressed_odd_y_e2e() {
     std::cout << "[*] E2E: address hybrid uncompressed odd-Y + GLV (14-bit)...\n";
     BigInt priv = find_odd_y_key_in_range(8192 + 123, 16383);
     DerivedKeyInfo info{};
-    assert(derive_key_info(priv, info));
+    REQUIRE(derive_key_info(priv, info));
 
     auto target_file = write_temp_file("bchaves_e2e_addr_hyb.txt", info.address_uncompressed);
     AddressOptions opts;
@@ -99,10 +106,10 @@ void test_address_hybrid_uncompressed_odd_y_e2e() {
         CoutCapture cap;
         int rc = run_address(opts);
         captured = cap.buffer.str();
-        assert(rc == 0);
+        REQUIRE(rc == 0);
     }
     std::filesystem::remove(target_file);
-    assert(captured.find(info.wif_compressed) != std::string::npos);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
     std::cout << "  [+] PASSED\n";
 }
 
@@ -110,7 +117,7 @@ void test_bsgs_e2e() {
     std::cout << "[*] E2E: bsgs (18-bit)...\n";
     BigInt priv(198765ULL); // in [131072, 262143]
     DerivedKeyInfo info{};
-    assert(derive_key_info(priv, info));
+    REQUIRE(derive_key_info(priv, info));
 
     auto target_file = write_temp_file("bchaves_e2e_bsgs.txt", info.pubkey_compressed_hex);
     BsgsOptions opts;
@@ -125,10 +132,10 @@ void test_bsgs_e2e() {
         CoutCapture cap;
         int rc = run_bsgs(opts);
         captured = cap.buffer.str();
-        assert(rc == 0);
+        REQUIRE(rc == 0);
     }
     std::filesystem::remove(target_file);
-    assert(captured.find(info.wif_compressed) != std::string::npos);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
     std::cout << "  [+] PASSED\n";
 }
 
@@ -136,7 +143,7 @@ void test_kangaroo_e2e() {
     std::cout << "[*] E2E: kangaroo (28-bit, SIMD fleet + adaptive jump table)...\n";
     BigInt priv(190000000ULL); // in [2^27, 2^28 - 1]
     DerivedKeyInfo info{};
-    assert(derive_key_info(priv, info));
+    REQUIRE(derive_key_info(priv, info));
 
     auto target_file = write_temp_file("bchaves_e2e_kangaroo.txt", info.pubkey_compressed_hex);
     KangarooOptions opts;
@@ -152,10 +159,65 @@ void test_kangaroo_e2e() {
         CoutCapture cap;
         int rc = run_kangaroo(opts);
         captured = cap.buffer.str();
-        assert(rc == 0);
+        REQUIRE(rc == 0);
     }
     std::filesystem::remove(target_file);
-    assert(captured.find(info.wif_compressed) != std::string::npos);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
+    std::cout << "  [+] PASSED\n";
+}
+
+void test_address_hybrid_compressed_e2e() {
+    std::cout << "[*] E2E: address hybrid compressed (14-bit, 2 threads)...\n";
+    BigInt priv(9876ULL); // in [8192, 16383]
+    DerivedKeyInfo info{};
+    REQUIRE(derive_key_info(priv, info));
+
+    auto target_file = write_temp_file("bchaves_e2e_addr_hyb_comp.txt", info.address_compressed);
+    AddressOptions opts;
+    opts.target_path = target_file;
+    opts.bits = 14;
+    opts.threads = 2;
+    opts.mode = SearchMode::hybrid;
+    opts.type = SearchType::compress;
+    opts.checkpoint_enabled = false;
+    opts.benchmark = true;
+
+    std::string captured;
+    {
+        CoutCapture cap;
+        int rc = run_address(opts);
+        captured = cap.buffer.str();
+        REQUIRE(rc == 0);
+    }
+    std::filesystem::remove(target_file);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
+    std::cout << "  [+] PASSED\n";
+}
+
+void test_kangaroo_multithread_30bit_e2e() {
+    std::cout << "[*] E2E: kangaroo (30-bit, 2 threads, affine batching)...\n";
+    BigInt priv(777654321ULL); // in [2^29, 2^30 - 1]
+    DerivedKeyInfo info{};
+    REQUIRE(derive_key_info(priv, info));
+
+    auto target_file = write_temp_file("bchaves_e2e_kangaroo_mt.txt", info.pubkey_compressed_hex);
+    KangarooOptions opts;
+    opts.target_path = target_file;
+    opts.range = "bits:30";
+    opts.threads = 2;
+    opts.max_ram_mb = 64;
+    opts.checkpoint_enabled = false;
+    opts.benchmark = true;
+
+    std::string captured;
+    {
+        CoutCapture cap;
+        int rc = run_kangaroo(opts);
+        captured = cap.buffer.str();
+        REQUIRE(rc == 0);
+    }
+    std::filesystem::remove(target_file);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
     std::cout << "  [+] PASSED\n";
 }
 
@@ -165,8 +227,10 @@ int main() {
     std::cout << "=== Bchaves E2E Search Engine Suite ===\n\n";
     test_address_sequential_e2e();
     test_address_hybrid_uncompressed_odd_y_e2e();
+    test_address_hybrid_compressed_e2e();
     test_bsgs_e2e();
     test_kangaroo_e2e();
+    test_kangaroo_multithread_30bit_e2e();
     std::cout << "\n[+] ALL E2E ENGINE TESTS PASSED\n";
     return 0;
 }
