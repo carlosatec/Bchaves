@@ -8,6 +8,7 @@
  * License:    MIT (c) 2026
  */
 #include "core/secp256k1.hpp"
+#include "system/hardware.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -373,136 +374,91 @@ BigInt mod_sub(const BigInt& a, const BigInt& b, const BigInt& p) {
     return sub_mod_exact(a, b, p);
 }
 
-// Fast 256-bit reduction for P = 2^256 - 2^32 - 977
-void reduce_p256_64(std::uint64_t* res, const std::uint64_t* wide) {
-    // 512-bit wide = L + H * 2^256
-    // Reduction: L + H * (2^32 + 977)
-    
-    // 1. Calculate L + H * 977
-    uint64_t r1[5];
-    unsigned __int128 carry = 0;
-    for (int i = 0; i < 4; ++i) {
-        carry += (unsigned __int128)wide[i+4] * 977 + wide[i];
-        r1[i] = (std::uint64_t)carry;
-        carry >>= 64;
-    }
-    r1[4] = (std::uint64_t)carry;
-    
-    // 2. Add H * 2^32
-    uint64_t r2[5];
-    carry = 0;
-    for (int i = 0; i < 4; ++i) {
-        uint64_t term = (wide[i+4] << 32);
-        if (i > 0) term |= (wide[i+3] >> 32);
-        
-        carry += (unsigned __int128)r1[i] + term;
-        r2[i] = (std::uint64_t)carry;
-        carry >>= 64;
-    }
-    r2[4] = (std::uint64_t)carry + r1[4] + (wide[7] >> 32);
-    
-    // 3. Final ripple: r2[4] * (2^32 + 977)
-    uint64_t h_over = r2[4];
-    unsigned __int128 extra = (unsigned __int128)h_over * 977;
-    unsigned __int128 ripple_32 = (unsigned __int128)h_over << 32;
-    
-    carry = 0;
-    carry += (unsigned __int128)r2[0] + (std::uint64_t)extra + (std::uint64_t)ripple_32;
-    res[0] = (std::uint64_t)carry;
-    carry >>= 64;
-    
-    carry += (unsigned __int128)r2[1] + (std::uint64_t)(extra >> 64) + (std::uint64_t)(ripple_32 >> 64);
-    res[1] = (std::uint64_t)carry;
-    carry >>= 64;
-    
-    carry += (unsigned __int128)r2[2];
-    res[2] = (std::uint64_t)carry;
-    carry >>= 64;
-    
-    carry += (unsigned __int128)r2[3];
-    res[3] = (std::uint64_t)carry;
-    carry >>= 64;
-    
-    // 4. Handle any final carry out of 256 bits
-    if (carry) {
-        unsigned __int128 final_ripple = (unsigned __int128)carry * 977 + ((unsigned __int128)carry << 32);
-        unsigned __int128 acc = (unsigned __int128)res[0] + final_ripple;
-        res[0] = (std::uint64_t)acc;
-        acc >>= 64;
-        
-        acc += (unsigned __int128)res[1];
-        res[1] = (std::uint64_t)acc;
-        acc >>= 64;
-        
-        acc += (unsigned __int128)res[2];
-        res[2] = (std::uint64_t)acc;
-        acc >>= 64;
-        
-        acc += (unsigned __int128)res[3];
-        res[3] = (std::uint64_t)acc;
+// Single-pass 256-bit Crandall reduction for P = 2^256 - 0x1000003D1 (2^32 + 977)
+inline void reduce_p256_64_inline(std::uint64_t* res, const std::uint64_t* wide) {
+    constexpr std::uint64_t kC = 0x1000003D1ULL;
+    unsigned __int128 acc = static_cast<unsigned __int128>(wide[4]) * kC + wide[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + static_cast<unsigned __int128>(wide[5]) * kC + wide[1];
+    const std::uint64_t r1 = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + static_cast<unsigned __int128>(wide[6]) * kC + wide[2];
+    const std::uint64_t r2 = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + static_cast<unsigned __int128>(wide[7]) * kC + wide[3];
+    const std::uint64_t r3 = static_cast<std::uint64_t>(acc);
+    const std::uint64_t h = static_cast<std::uint64_t>(acc >> 64u);
+
+    acc = static_cast<unsigned __int128>(h) * kC + r0;
+    res[0] = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + r1;
+    res[1] = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + r2;
+    res[2] = static_cast<std::uint64_t>(acc);
+    acc = (acc >> 64u) + r3;
+    res[3] = static_cast<std::uint64_t>(acc);
+
+    const std::uint64_t c = static_cast<std::uint64_t>(acc >> 64u);
+    if (c) {
+        acc = static_cast<unsigned __int128>(c) * kC + res[0];
+        res[0] = static_cast<std::uint64_t>(acc);
+        acc = (acc >> 64u) + res[1];
+        res[1] = static_cast<std::uint64_t>(acc);
+        acc = (acc >> 64u) + res[2];
+        res[2] = static_cast<std::uint64_t>(acc);
+        res[3] += static_cast<std::uint64_t>(acc >> 64u);
     }
 }
 
-BigInt mod_mul_k1(const BigInt& a, const BigInt& b) {
-    std::uint64_t wide[8]{};
+void reduce_p256_64(std::uint64_t* res, const std::uint64_t* wide) {
+    reduce_p256_64_inline(res, wide);
+}
 
-    // Specialized reduction for the secp256k1 field prime.
-    unsigned __int128 p00 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[0];
+inline void mul_wide_256_k1_portable(const BigInt& a, const BigInt& b, std::uint64_t wide[8]) {
+    const unsigned __int128 p00 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[0];
     wide[0] = static_cast<std::uint64_t>(p00);
-    unsigned __int128 p01 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[1] + (p00 >> 64u);
+    const unsigned __int128 p01 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[1] + (p00 >> 64u);
     wide[1] = static_cast<std::uint64_t>(p01);
-    unsigned __int128 p02 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[2] + (p01 >> 64u);
+    const unsigned __int128 p02 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[2] + (p01 >> 64u);
     wide[2] = static_cast<std::uint64_t>(p02);
-    unsigned __int128 p03 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[3] + (p02 >> 64u);
+    const unsigned __int128 p03 = static_cast<unsigned __int128>(a.limbs[0]) * b.limbs[3] + (p02 >> 64u);
     wide[3] = static_cast<std::uint64_t>(p03);
     wide[4] = static_cast<std::uint64_t>(p03 >> 64u);
 
-    unsigned __int128 p10 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[0] + wide[1];
+    const unsigned __int128 p10 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[0] + wide[1];
     wide[1] = static_cast<std::uint64_t>(p10);
-    unsigned __int128 p11 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[1] + wide[2] + (p10 >> 64u);
+    const unsigned __int128 p11 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[1] + wide[2] + (p10 >> 64u);
     wide[2] = static_cast<std::uint64_t>(p11);
-    unsigned __int128 p12 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[2] + wide[3] + (p11 >> 64u);
+    const unsigned __int128 p12 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[2] + wide[3] + (p11 >> 64u);
     wide[3] = static_cast<std::uint64_t>(p12);
-    unsigned __int128 p13 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[3] + wide[4] + (p12 >> 64u);
+    const unsigned __int128 p13 = static_cast<unsigned __int128>(a.limbs[1]) * b.limbs[3] + wide[4] + (p12 >> 64u);
     wide[4] = static_cast<std::uint64_t>(p13);
     wide[5] = static_cast<std::uint64_t>(p13 >> 64u);
 
-    unsigned __int128 p20 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[0] + wide[2];
+    const unsigned __int128 p20 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[0] + wide[2];
     wide[2] = static_cast<std::uint64_t>(p20);
-    unsigned __int128 p21 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[1] + wide[3] + (p20 >> 64u);
+    const unsigned __int128 p21 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[1] + wide[3] + (p20 >> 64u);
     wide[3] = static_cast<std::uint64_t>(p21);
-    unsigned __int128 p22 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[2] + wide[4] + (p21 >> 64u);
+    const unsigned __int128 p22 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[2] + wide[4] + (p21 >> 64u);
     wide[4] = static_cast<std::uint64_t>(p22);
-    unsigned __int128 p23 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[3] + wide[5] + (p22 >> 64u);
+    const unsigned __int128 p23 = static_cast<unsigned __int128>(a.limbs[2]) * b.limbs[3] + wide[5] + (p22 >> 64u);
     wide[5] = static_cast<std::uint64_t>(p23);
     wide[6] = static_cast<std::uint64_t>(p23 >> 64u);
 
-    unsigned __int128 p30 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[0] + wide[3];
+    const unsigned __int128 p30 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[0] + wide[3];
     wide[3] = static_cast<std::uint64_t>(p30);
-    unsigned __int128 p31 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[1] + wide[4] + (p30 >> 64u);
+    const unsigned __int128 p31 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[1] + wide[4] + (p30 >> 64u);
     wide[4] = static_cast<std::uint64_t>(p31);
-    unsigned __int128 p32 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[2] + wide[5] + (p31 >> 64u);
+    const unsigned __int128 p32 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[2] + wide[5] + (p31 >> 64u);
     wide[5] = static_cast<std::uint64_t>(p32);
-    unsigned __int128 p33 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[3] + wide[6] + (p32 >> 64u);
+    const unsigned __int128 p33 = static_cast<unsigned __int128>(a.limbs[3]) * b.limbs[3] + wide[6] + (p32 >> 64u);
     wide[6] = static_cast<std::uint64_t>(p33);
     wide[7] = static_cast<std::uint64_t>(p33 >> 64u);
-
-    BigInt out;
-    reduce_p256_64(out.limbs.data(), wide);
-    for (int i = 0; i < 2; ++i) {
-        if (out >= kFieldPrime) out -= kFieldPrime;
-    }
-    return out;
 }
 
-BigInt mod_square_k1(const BigInt& a) {
-    std::uint64_t wide[8]{};
-    unsigned __int128 prod = 0;
-    unsigned __int128 carry = 0;
-
-    prod = static_cast<unsigned __int128>(a.limbs[0]) * a.limbs[1];
+inline void sqr_wide_256_k1_portable(const BigInt& a, std::uint64_t wide[8]) {
+    wide[0] = 0;
+    unsigned __int128 prod = static_cast<unsigned __int128>(a.limbs[0]) * a.limbs[1];
     wide[1] = static_cast<std::uint64_t>(prod);
-    carry = prod >> 64u;
+    unsigned __int128 carry = prod >> 64u;
 
     prod = static_cast<unsigned __int128>(a.limbs[0]) * a.limbs[2] + carry;
     wide[2] = static_cast<std::uint64_t>(prod);
@@ -532,44 +488,255 @@ BigInt mod_square_k1(const BigInt& a) {
     }
     wide[7] = shift_carry;
 
-    // 3. Add diagonal terms a_i^2
-    unsigned __int128 p = (unsigned __int128)a.limbs[0] * a.limbs[0];
-    unsigned __int128 c = (unsigned __int128)wide[0] + (std::uint64_t)p;
-    wide[0] = (std::uint64_t)c;
+    unsigned __int128 p = static_cast<unsigned __int128>(a.limbs[0]) * a.limbs[0];
+    unsigned __int128 c = static_cast<unsigned __int128>(wide[0]) + static_cast<std::uint64_t>(p);
+    wide[0] = static_cast<std::uint64_t>(c);
     c >>= 64;
-    c += (unsigned __int128)wide[1] + (p >> 64);
-    wide[1] = (std::uint64_t)c;
-    c >>= 64;
-    
-    p = (unsigned __int128)a.limbs[1] * a.limbs[1];
-    c += (unsigned __int128)wide[2] + (std::uint64_t)p;
-    wide[2] = (std::uint64_t)c;
-    c >>= 64;
-    c += (unsigned __int128)wide[3] + (p >> 64);
-    wide[3] = (std::uint64_t)c;
+    c += static_cast<unsigned __int128>(wide[1]) + (p >> 64);
+    wide[1] = static_cast<std::uint64_t>(c);
     c >>= 64;
 
-    p = (unsigned __int128)a.limbs[2] * a.limbs[2];
-    c += (unsigned __int128)wide[4] + (std::uint64_t)p;
-    wide[4] = (std::uint64_t)c;
+    p = static_cast<unsigned __int128>(a.limbs[1]) * a.limbs[1];
+    c += static_cast<unsigned __int128>(wide[2]) + static_cast<std::uint64_t>(p);
+    wide[2] = static_cast<std::uint64_t>(c);
     c >>= 64;
-    c += (unsigned __int128)wide[5] + (p >> 64);
-    wide[5] = (std::uint64_t)c;
+    c += static_cast<unsigned __int128>(wide[3]) + (p >> 64);
+    wide[3] = static_cast<std::uint64_t>(c);
     c >>= 64;
 
-    p = (unsigned __int128)a.limbs[3] * a.limbs[3];
-    c += (unsigned __int128)wide[6] + (std::uint64_t)p;
-    wide[6] = (std::uint64_t)c;
+    p = static_cast<unsigned __int128>(a.limbs[2]) * a.limbs[2];
+    c += static_cast<unsigned __int128>(wide[4]) + static_cast<std::uint64_t>(p);
+    wide[4] = static_cast<std::uint64_t>(c);
     c >>= 64;
-    c += (unsigned __int128)wide[7] + (p >> 64);
-    wide[7] = (std::uint64_t)c;
+    c += static_cast<unsigned __int128>(wide[5]) + (p >> 64);
+    wide[5] = static_cast<std::uint64_t>(c);
+    c >>= 64;
 
+    p = static_cast<unsigned __int128>(a.limbs[3]) * a.limbs[3];
+    c += static_cast<unsigned __int128>(wide[6]) + static_cast<std::uint64_t>(p);
+    wide[6] = static_cast<std::uint64_t>(c);
+    c >>= 64;
+    c += static_cast<unsigned __int128>(wide[7]) + (p >> 64);
+    wide[7] = static_cast<std::uint64_t>(c);
+}
+
+inline BigInt mod_mul_k1_portable(const BigInt& a, const BigInt& b) {
+    std::uint64_t wide[8];
+    mul_wide_256_k1_portable(a, b, wide);
     BigInt out;
-    reduce_p256_64(out.limbs.data(), wide);
+    reduce_p256_64_inline(out.limbs.data(), wide);
     for (int i = 0; i < 2; ++i) {
         if (out >= kFieldPrime) out -= kFieldPrime;
     }
     return out;
+}
+
+inline BigInt mod_square_k1_portable(const BigInt& a) {
+    std::uint64_t wide[8];
+    sqr_wide_256_k1_portable(a, wide);
+    BigInt out;
+    reduce_p256_64_inline(out.limbs.data(), wide);
+    for (int i = 0; i < 2; ++i) {
+        if (out >= kFieldPrime) out -= kFieldPrime;
+    }
+    return out;
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__BMI2__) && defined(__ADX__)
+#define BCHAVES_BMI2_ADX_FN inline
+#else
+#define BCHAVES_BMI2_ADX_FN __attribute__((target("bmi2,adx"))) inline
+#endif
+
+BCHAVES_BMI2_ADX_FN void mul_wide_256_k1_bmi2_adx(
+    const BigInt& a, const BigInt& b, std::uint64_t wide[8]) {
+    const std::uint64_t* ap = a.limbs.data();
+    const std::uint64_t* bp = b.limbs.data();
+    std::uint64_t* rp = wide;
+    std::uint64_t t0, t1, t2, t3, t4, lo, hi;
+    __asm__ __volatile__(
+        // Row 0: rdx = a[0]
+        "movq   0(%[ap]), %%rdx\n\t"
+        "mulx   0(%[bp]), %[t0], %[hi]\n\t"
+        "movq   %[t0], 0(%[rp])\n\t"
+        "mulx   8(%[bp]), %[t1], %[t2]\n\t"
+        "addq   %[hi], %[t1]\n\t"
+        "mulx   16(%[bp]), %[lo], %[t3]\n\t"
+        "adcq   %[lo], %[t2]\n\t"
+        "mulx   24(%[bp]), %[lo], %[t4]\n\t"
+        "adcq   %[lo], %[t3]\n\t"
+        "adcq   $0, %[t4]\n\t"
+        // Row 1: rdx = a[1] -> accum into (t1, t2, t3, t4, t0=0)
+        "xorl   %k[t0], %k[t0]\n\t"
+        "movq   8(%[ap]), %%rdx\n\t"
+        "mulx   0(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t1]\n\t"
+        "adoxq  %[hi], %[t2]\n\t"
+        "movq   %[t1], 8(%[rp])\n\t"
+        "mulx   8(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t2]\n\t"
+        "adoxq  %[hi], %[t3]\n\t"
+        "mulx   16(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t3]\n\t"
+        "adoxq  %[hi], %[t4]\n\t"
+        "mulx   24(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t4]\n\t"
+        "adoxq  %[hi], %[t0]\n\t"
+        "movl   $0, %k[lo]\n\t"
+        "adcxq  %[lo], %[t0]\n\t"
+        // Row 2: rdx = a[2] -> accum into (t2, t3, t4, t0, t1=0)
+        "xorl   %k[t1], %k[t1]\n\t"
+        "movq   16(%[ap]), %%rdx\n\t"
+        "mulx   0(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t2]\n\t"
+        "adoxq  %[hi], %[t3]\n\t"
+        "movq   %[t2], 16(%[rp])\n\t"
+        "mulx   8(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t3]\n\t"
+        "adoxq  %[hi], %[t4]\n\t"
+        "mulx   16(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t4]\n\t"
+        "adoxq  %[hi], %[t0]\n\t"
+        "mulx   24(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t0]\n\t"
+        "adoxq  %[hi], %[t1]\n\t"
+        "movl   $0, %k[lo]\n\t"
+        "adcxq  %[lo], %[t1]\n\t"
+        // Row 3: rdx = a[3] -> accum into (t3, t4, t0, t1, t2=0)
+        "xorl   %k[t2], %k[t2]\n\t"
+        "movq   24(%[ap]), %%rdx\n\t"
+        "mulx   0(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t3]\n\t"
+        "adoxq  %[hi], %[t4]\n\t"
+        "movq   %[t3], 24(%[rp])\n\t"
+        "mulx   8(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t4]\n\t"
+        "adoxq  %[hi], %[t0]\n\t"
+        "mulx   16(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t0]\n\t"
+        "adoxq  %[hi], %[t1]\n\t"
+        "mulx   24(%[bp]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t1]\n\t"
+        "adoxq  %[hi], %[t2]\n\t"
+        "movl   $0, %k[lo]\n\t"
+        "adcxq  %[lo], %[t2]\n\t"
+        "movq   %[t4], 32(%[rp])\n\t"
+        "movq   %[t0], 40(%[rp])\n\t"
+        "movq   %[t1], 48(%[rp])\n\t"
+        "movq   %[t2], 56(%[rp])\n\t"
+        : [t0] "=&r"(t0), [t1] "=&r"(t1), [t2] "=&r"(t2), [t3] "=&r"(t3),
+          [t4] "=&r"(t4), [lo] "=&r"(lo), [hi] "=&r"(hi),
+          "=m"(*reinterpret_cast<std::uint64_t(*)[8]>(rp))
+        : [ap] "r"(ap), [bp] "r"(bp), [rp] "r"(rp)
+        : "rdx", "cc", "memory");
+}
+
+BCHAVES_BMI2_ADX_FN void sqr_wide_256_k1_bmi2_adx(const BigInt& a, std::uint64_t wide[8]) {
+    const std::uint64_t* ap = a.limbs.data();
+    std::uint64_t* rp = wide;
+    std::uint64_t t1, t2, t3, t4, t5, t6, t7, lo, hi;
+    __asm__ __volatile__(
+        "xorl   %k[t7], %k[t7]\n\t"
+        // a[0] * a[1..3]
+        "movq   0(%[ap]), %%rdx\n\t"
+        "mulx   8(%[ap]), %[t1], %[t2]\n\t"
+        "mulx   16(%[ap]), %[lo], %[t3]\n\t"
+        "addq   %[lo], %[t2]\n\t"
+        "mulx   24(%[ap]), %[lo], %[t4]\n\t"
+        "adcq   %[lo], %[t3]\n\t"
+        "adcq   $0, %[t4]\n\t"
+        // a[1] * a[2..3] -> accum into (t3, t4, t5=0) using dual carry
+        "xorl   %k[t5], %k[t5]\n\t"
+        "movq   8(%[ap]), %%rdx\n\t"
+        "mulx   16(%[ap]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t3]\n\t"
+        "adoxq  %[hi], %[t4]\n\t"
+        "mulx   24(%[ap]), %[lo], %[hi]\n\t"
+        "adcxq  %[lo], %[t4]\n\t"
+        "adoxq  %[hi], %[t5]\n\t"
+        "adcxq  %[t7], %[t5]\n\t"
+        // a[2] * a[3] -> accum into (t5, t6)
+        "movq   16(%[ap]), %%rdx\n\t"
+        "mulx   24(%[ap]), %[lo], %[t6]\n\t"
+        "addq   %[lo], %[t5]\n\t"
+        "adcq   $0, %[t6]\n\t"
+        // Double off-diagonals (t1..t6) into (t7:t6..t1)
+        "addq   %[t1], %[t1]\n\t"
+        "adcq   %[t2], %[t2]\n\t"
+        "adcq   %[t3], %[t3]\n\t"
+        "adcq   %[t4], %[t4]\n\t"
+        "adcq   %[t5], %[t5]\n\t"
+        "adcq   %[t6], %[t6]\n\t"
+        "adcq   $0, %[t7]\n\t"
+        // Add diagonal squares a[i]^2
+        "movq   0(%[ap]), %%rdx\n\t"
+        "mulx   %%rdx, %[lo], %[hi]\n\t"
+        "movq   %[lo], 0(%[rp])\n\t"
+        "addq   %[hi], %[t1]\n\t"
+        "movq   %[t1], 8(%[rp])\n\t"
+        "movq   8(%[ap]), %%rdx\n\t"
+        "mulx   %%rdx, %[lo], %[hi]\n\t"
+        "adcq   %[lo], %[t2]\n\t"
+        "movq   %[t2], 16(%[rp])\n\t"
+        "adcq   %[hi], %[t3]\n\t"
+        "movq   %[t3], 24(%[rp])\n\t"
+        "movq   16(%[ap]), %%rdx\n\t"
+        "mulx   %%rdx, %[lo], %[hi]\n\t"
+        "adcq   %[lo], %[t4]\n\t"
+        "movq   %[t4], 32(%[rp])\n\t"
+        "adcq   %[hi], %[t5]\n\t"
+        "movq   %[t5], 40(%[rp])\n\t"
+        "movq   24(%[ap]), %%rdx\n\t"
+        "mulx   %%rdx, %[lo], %[hi]\n\t"
+        "adcq   %[lo], %[t6]\n\t"
+        "movq   %[t6], 48(%[rp])\n\t"
+        "adcq   %[hi], %[t7]\n\t"
+        "movq   %[t7], 56(%[rp])\n\t"
+        : [t1] "=&r"(t1), [t2] "=&r"(t2), [t3] "=&r"(t3), [t4] "=&r"(t4),
+          [t5] "=&r"(t5), [t6] "=&r"(t6), [t7] "=&r"(t7), [lo] "=&r"(lo),
+          [hi] "=&r"(hi), "=m"(*reinterpret_cast<std::uint64_t(*)[8]>(rp))
+        : [ap] "r"(ap), [rp] "r"(rp)
+        : "rdx", "cc", "memory");
+}
+
+BCHAVES_BMI2_ADX_FN BigInt mod_mul_k1_bmi2_adx(const BigInt& a, const BigInt& b) {
+    std::uint64_t wide[8];
+    mul_wide_256_k1_bmi2_adx(a, b, wide);
+    BigInt out;
+    reduce_p256_64_inline(out.limbs.data(), wide);
+    for (int i = 0; i < 2; ++i) {
+        if (out >= kFieldPrime) out -= kFieldPrime;
+    }
+    return out;
+}
+
+BCHAVES_BMI2_ADX_FN BigInt mod_square_k1_bmi2_adx(const BigInt& a) {
+    std::uint64_t wide[8];
+    sqr_wide_256_k1_bmi2_adx(a, wide);
+    BigInt out;
+    reduce_p256_64_inline(out.limbs.data(), wide);
+    for (int i = 0; i < 2; ++i) {
+        if (out >= kFieldPrime) out -= kFieldPrime;
+    }
+    return out;
+}
+#endif
+
+BigInt mod_mul_k1(const BigInt& a, const BigInt& b) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__) && defined(__ADX__)
+    return mod_mul_k1_bmi2_adx(a, b);
+#else
+    return mod_mul_k1_portable(a, b);
+#endif
+}
+
+BigInt mod_square_k1(const BigInt& a) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__) && defined(__ADX__)
+    return mod_square_k1_bmi2_adx(a);
+#else
+    return mod_square_k1_portable(a);
+#endif
 }
 
 // Optimized mod_mul
@@ -628,15 +795,16 @@ bool is_point_on_curve(const BigInt& x, const BigInt& y) {
         return false;
     }
     const BigInt lhs = mod_square_k1(y);
-    const BigInt rhs = mod_add(mod_mul_k1(mod_square_k1(x), x), BigInt(7), kFieldPrime);
+    const BigInt rhs = mod_add_k1(mod_mul_k1(mod_square_k1(x), x), BigInt(7));
     return lhs == rhs;
 }
 
-static BigInt mod_inv_k1_chain(const BigInt& a) {
+template <BigInt (*MulFn)(const BigInt&, const BigInt&), BigInt (*SqrFn)(const BigInt&)>
+static inline BigInt mod_inv_k1_chain_impl(const BigInt& a) {
     auto sq_mul = [](const BigInt& base, int squarings, const BigInt& mul_val) {
         BigInt r = base;
-        for (int i = 0; i < squarings; ++i) r = mod_square_k1(r);
-        return mod_mul_k1(r, mul_val);
+        for (int i = 0; i < squarings; ++i) r = SqrFn(r);
+        return MulFn(r, mul_val);
     };
     const BigInt x2 = sq_mul(a, 1, a);
     const BigInt x3 = sq_mul(x2, 1, a);
@@ -653,6 +821,33 @@ static BigInt mod_inv_k1_chain(const BigInt& a) {
     t = sq_mul(t, 5, a);
     t = sq_mul(t, 3, x2);
     return sq_mul(t, 2, a);
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !(defined(__BMI2__) && defined(__ADX__))
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+static BigInt mod_inv_k1_chain_bmi2_adx(const BigInt& a) {
+    return mod_inv_k1_chain_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx>(a);
+}
+#endif
+
+static BigInt mod_inv_k1_chain(const BigInt& a) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__) && defined(__ADX__)
+    return mod_inv_k1_chain_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx>(a);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    using InvFn = BigInt (*)(const BigInt&);
+    static std::once_flag once;
+    static InvFn chosen = nullptr;
+    std::call_once(once, []() {
+        const auto& hw = bchaves::system::detect_hardware();
+        const std::uint32_t need = bchaves::system::cpu_bmi2 | bchaves::system::cpu_adx;
+        chosen = ((hw.features & need) == need)
+                     ? &mod_inv_k1_chain_bmi2_adx
+                     : &mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>;
+    });
+    return chosen(a);
+#else
+    return mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>(a);
+#endif
 }
 
 // Modular Inversion using Extended Euclidean Algorithm
@@ -692,20 +887,20 @@ Secp256k1Point from_jacobian(const PointJacobian& p) {
 PointJacobian double_point(const PointJacobian& p) {
     if (p.z.is_zero()) return p;
     const BigInt x2 = mod_square_k1(p.x);
-    const BigInt m = mod_add(x2, mod_add(x2, x2, kFieldPrime), kFieldPrime);
+    const BigInt m = mod_add_k1(x2, mod_add_k1(x2, x2));
     const BigInt y2 = mod_square_k1(p.y);
     const BigInt xy2 = mod_mul_k1(p.x, y2);
-    const BigInt xy2_2 = mod_add(xy2, xy2, kFieldPrime);
-    const BigInt s = mod_add(xy2_2, xy2_2, kFieldPrime);
-    const BigInt s2 = mod_add(s, s, kFieldPrime);
-    const BigInt x_res = mod_sub(mod_square_k1(m), s2, kFieldPrime);
+    const BigInt xy2_2 = mod_add_k1(xy2, xy2);
+    const BigInt s = mod_add_k1(xy2_2, xy2_2);
+    const BigInt s2 = mod_add_k1(s, s);
+    const BigInt x_res = mod_sub_k1(mod_square_k1(m), s2);
     const BigInt y4 = mod_square_k1(y2);
-    const BigInt y4_2 = mod_add(y4, y4, kFieldPrime);
-    const BigInt y4_4 = mod_add(y4_2, y4_2, kFieldPrime);
-    const BigInt y4_8 = mod_add(y4_4, y4_4, kFieldPrime);
-    const BigInt y_res = mod_sub(mod_mul_k1(m, mod_sub(s, x_res, kFieldPrime)), y4_8, kFieldPrime);
+    const BigInt y4_2 = mod_add_k1(y4, y4);
+    const BigInt y4_4 = mod_add_k1(y4_2, y4_2);
+    const BigInt y4_8 = mod_add_k1(y4_4, y4_4);
+    const BigInt y_res = mod_sub_k1(mod_mul_k1(m, mod_sub_k1(s, x_res)), y4_8);
     const BigInt yz = mod_mul_k1(p.y, p.z);
-    const BigInt z_res = mod_add(yz, yz, kFieldPrime);
+    const BigInt z_res = mod_add_k1(yz, yz);
     return {x_res, y_res, z_res};
 }
 
@@ -719,13 +914,13 @@ PointJacobian add_points(const PointJacobian& p1, const PointJacobian& p2) {
     BigInt s1 = mod_mul_k1(p1.y, mod_mul_k1(p2.z, z2_2));
     BigInt s2 = mod_mul_k1(p2.y, mod_mul_k1(p1.z, z1_2));
     if (u1 == u2) return (s1 == s2) ? double_point(p1) : PointJacobian{0, 0, 0};
-    BigInt h = mod_sub(u2, u1, kFieldPrime);
-    BigInt r = mod_sub(s2, s1, kFieldPrime);
+    BigInt h = mod_sub_k1(u2, u1);
+    BigInt r = mod_sub_k1(s2, s1);
     BigInt h2 = mod_square_k1(h);
     BigInt h3 = mod_mul_k1(h, h2);
     BigInt v = mod_mul_k1(u1, h2);
-    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_add(v, v, kFieldPrime), kFieldPrime);
-    BigInt y_res = mod_sub(mod_mul_k1(r, mod_sub(v, x_res, kFieldPrime)), mod_mul_k1(s1, h3), kFieldPrime);
+    BigInt x_res = mod_sub_k1(mod_sub_k1(mod_square_k1(r), h3), mod_add_k1(v, v));
+    BigInt y_res = mod_sub_k1(mod_mul_k1(r, mod_sub_k1(v, x_res)), mod_mul_k1(s1, h3));
     BigInt z_res = mod_mul_k1(mod_mul_k1(p1.z, p2.z), h);
     return {x_res, y_res, z_res};
 }
@@ -737,18 +932,20 @@ PointJacobian add_points_mixed(const PointJacobian& p1, const Secp256k1Point& p2
     BigInt u2 = mod_mul_k1(p2.x, z1_2);
     BigInt s2 = mod_mul_k1(p2.y, mod_mul_k1(p1.z, z1_2));
     if (p1.x == u2) return (p1.y == s2) ? double_point(p1) : PointJacobian{0, 0, 0};
-    BigInt h = mod_sub(u2, p1.x, kFieldPrime);
-    BigInt r = mod_sub(s2, p1.y, kFieldPrime);
+    BigInt h = mod_sub_k1(u2, p1.x);
+    BigInt r = mod_sub_k1(s2, p1.y);
     BigInt h2 = mod_square_k1(h);
     BigInt h3 = mod_mul_k1(h, h2);
     BigInt v = mod_mul_k1(p1.x, h2);
-    BigInt x_res = mod_sub(mod_sub(mod_square_k1(r), h3, kFieldPrime), mod_add(v, v, kFieldPrime), kFieldPrime);
-    BigInt y_res = mod_sub(mod_mul_k1(r, mod_sub(v, x_res, kFieldPrime)), mod_mul_k1(p1.y, h3), kFieldPrime);
+    BigInt x_res = mod_sub_k1(mod_sub_k1(mod_square_k1(r), h3), mod_add_k1(v, v));
+    BigInt y_res = mod_sub_k1(mod_mul_k1(r, mod_sub_k1(v, x_res)), mod_mul_k1(p1.y, h3));
     BigInt z_res = mod_mul_k1(p1.z, h);
     return {x_res, y_res, z_res};
 }
 
-void batch_normalize(PointJacobian* points, Secp256k1Point* outputs, std::size_t count) {
+template <BigInt (*MulFn)(const BigInt&, const BigInt&), BigInt (*SqrFn)(const BigInt&),
+          BigInt (*InvFn)(const BigInt&)>
+static inline void batch_normalize_impl(PointJacobian* points, Secp256k1Point* outputs, std::size_t count) {
     if (count == 0) return;
     constexpr std::size_t MAX_STACK = 4096;
     alignas(32) BigInt prod_storage[MAX_STACK];
@@ -765,46 +962,112 @@ void batch_normalize(PointJacobian* points, Secp256k1Point* outputs, std::size_t
     for (std::size_t i = 1; i < count; ++i) {
         BigInt z = points[i].z;
         if (z.is_zero()) z = 1;
-        prods[i] = mod_mul_k1(prods[i-1], z);
+        prods[i] = MulFn(prods[i - 1], z);
     }
-    BigInt inv = mod_inv(prods[count-1], kFieldPrime);
+    BigInt inv = InvFn(prods[count - 1]);
     for (std::size_t i = count - 1; i > 0; --i) {
         BigInt z = points[i].z;
         if (z.is_zero()) {
             outputs[i] = {0, 0, true};
             continue;
         }
-        BigInt z_inv = mod_mul_k1(inv, prods[i-1]);
-        inv = mod_mul_k1(inv, z);
-        BigInt z_inv2 = mod_square_k1(z_inv);
-        BigInt z_inv3 = mod_mul_k1(z_inv2, z_inv);
-        outputs[i] = {mod_mul_k1(points[i].x, z_inv2), mod_mul_k1(points[i].y, z_inv3), false};
+        BigInt z_inv = MulFn(inv, prods[i - 1]);
+        inv = MulFn(inv, z);
+        BigInt z_inv2 = SqrFn(z_inv);
+        BigInt z_inv3 = MulFn(z_inv2, z_inv);
+        outputs[i] = {MulFn(points[i].x, z_inv2), MulFn(points[i].y, z_inv3), false};
     }
     BigInt z_inv = inv;
-    BigInt z_inv2 = mod_square_k1(z_inv);
-    BigInt z_inv3 = mod_mul_k1(z_inv2, z_inv);
-    outputs[0] = {mod_mul_k1(points[0].x, z_inv2), mod_mul_k1(points[0].y, z_inv3), points[0].z.is_zero()};
+    BigInt z_inv2 = SqrFn(z_inv);
+    BigInt z_inv3 = MulFn(z_inv2, z_inv);
+    outputs[0] = {MulFn(points[0].x, z_inv2), MulFn(points[0].y, z_inv3), points[0].z.is_zero()};
 }
 
-void batch_mod_inv_k1(BigInt* values, size_t count, BigInt* scratch) {
+template <BigInt (*MulFn)(const BigInt&, const BigInt&), BigInt (*InvFn)(const BigInt&)>
+static inline void batch_mod_inv_k1_impl(BigInt* values, size_t count, BigInt* scratch) {
     if (count == 0) return;
     scratch[0] = values[0];
     if (scratch[0].is_zero()) scratch[0] = 1;
     for (size_t i = 1; i < count; ++i) {
         BigInt v = values[i];
         if (v.is_zero()) v = 1;
-        scratch[i] = mod_mul_k1(scratch[i-1], v);
+        scratch[i] = MulFn(scratch[i - 1], v);
     }
-    BigInt inv = mod_inv(scratch[count-1], kFieldPrime);
+    BigInt inv = InvFn(scratch[count - 1]);
     for (size_t i = count - 1; i > 0; --i) {
         BigInt v = values[i];
         if (v.is_zero()) continue;
-        values[i] = mod_mul_k1(inv, scratch[i-1]);
-        inv = mod_mul_k1(inv, v);
+        values[i] = MulFn(inv, scratch[i - 1]);
+        inv = MulFn(inv, v);
     }
     if (!values[0].is_zero()) {
         values[0] = inv;
     }
+}
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && !(defined(__BMI2__) && defined(__ADX__))
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+static void batch_normalize_bmi2_adx(PointJacobian* points, Secp256k1Point* outputs, std::size_t count) {
+    batch_normalize_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx, mod_inv_k1_chain_bmi2_adx>(
+        points, outputs, count);
+}
+
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+static void batch_mod_inv_k1_bmi2_adx(BigInt* values, size_t count, BigInt* scratch) {
+    batch_mod_inv_k1_impl<mod_mul_k1_bmi2_adx, mod_inv_k1_chain_bmi2_adx>(values, count, scratch);
+}
+#endif
+
+void batch_normalize(PointJacobian* points, Secp256k1Point* outputs, std::size_t count) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__) && defined(__ADX__)
+    batch_normalize_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx,
+                         mod_inv_k1_chain_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx>>(
+        points, outputs, count);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    using Fn = void (*)(PointJacobian*, Secp256k1Point*, std::size_t);
+    static std::once_flag once;
+    static Fn chosen = nullptr;
+    std::call_once(once, []() {
+        const auto& hw = bchaves::system::detect_hardware();
+        const std::uint32_t need = bchaves::system::cpu_bmi2 | bchaves::system::cpu_adx;
+        chosen = ((hw.features & need) == need)
+                     ? &batch_normalize_bmi2_adx
+                     : &batch_normalize_impl<
+                           mod_mul_k1_portable, mod_square_k1_portable,
+                           mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>>;
+    });
+    chosen(points, outputs, count);
+#else
+    batch_normalize_impl<mod_mul_k1_portable, mod_square_k1_portable,
+                         mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>>(
+        points, outputs, count);
+#endif
+}
+
+void batch_mod_inv_k1(BigInt* values, size_t count, BigInt* scratch) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__)) && defined(__BMI2__) && defined(__ADX__)
+    batch_mod_inv_k1_impl<mod_mul_k1_bmi2_adx,
+                          mod_inv_k1_chain_impl<mod_mul_k1_bmi2_adx, mod_square_k1_bmi2_adx>>(
+        values, count, scratch);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    using Fn = void (*)(BigInt*, size_t, BigInt*);
+    static std::once_flag once;
+    static Fn chosen = nullptr;
+    std::call_once(once, []() {
+        const auto& hw = bchaves::system::detect_hardware();
+        const std::uint32_t need = bchaves::system::cpu_bmi2 | bchaves::system::cpu_adx;
+        chosen = ((hw.features & need) == need)
+                     ? &batch_mod_inv_k1_bmi2_adx
+                     : &batch_mod_inv_k1_impl<
+                           mod_mul_k1_portable,
+                           mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>>;
+    });
+    chosen(values, count, scratch);
+#else
+    batch_mod_inv_k1_impl<mod_mul_k1_portable,
+                          mod_inv_k1_chain_impl<mod_mul_k1_portable, mod_square_k1_portable>>(
+        values, count, scratch);
+#endif
 }
 
 Secp256k1Point secp256k1_add(const Secp256k1Point& a, const Secp256k1Point& b) {
@@ -818,6 +1081,7 @@ Secp256k1Point secp256k1_add(const Secp256k1Point& a, const Secp256k1Point& b) {
 namespace {
 Secp256k1BackendKind g_selected_backend = Secp256k1BackendKind::portable;
 const Secp256k1BackendInfo kInfoPort{"portable-64bit", true, false};
+const Secp256k1BackendInfo kInfoBmi2Adx{"x86_64-bmi2-adx", true, false};
 
 }  // anonymous namespace
 
@@ -826,7 +1090,17 @@ Secp256k1BackendKind active_secp256k1_backend() {
 }
 
 const Secp256k1BackendInfo& secp256k1_backend_info() {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__BMI2__) && defined(__ADX__)
+    return kInfoBmi2Adx;
+#else
+    const auto& hw = bchaves::system::detect_hardware();
+    const std::uint32_t need = bchaves::system::cpu_bmi2 | bchaves::system::cpu_adx;
+    return ((hw.features & need) == need) ? kInfoBmi2Adx : kInfoPort;
+#endif
+#else
     return kInfoPort;
+#endif
 }
 
 // Refatorado - usando versões globais acima
@@ -1067,7 +1341,7 @@ Secp256k1Point secp256k1_multiply_glv(const BigInt& scalar) {
     if (k2.is_zero()) {
         Secp256k1Point res = secp256k1_multiply(k1);
         if (k1_neg && !res.infinity) {
-            res.y = mod_sub(BigInt(0), res.y, kFieldPrime);
+            res.y = mod_sub_k1(BigInt(0), res.y);
         }
         return res;
     }
@@ -1075,8 +1349,8 @@ Secp256k1Point secp256k1_multiply_glv(const BigInt& scalar) {
     Secp256k1Point P1 = {kGeneratorX, kGeneratorY, false};
     Secp256k1Point P2 = phi(P1);
     
-    if (k1_neg) P1.y = mod_sub(BigInt(0), P1.y, kFieldPrime);
-    if (k2_neg) P2.y = mod_sub(BigInt(0), P2.y, kFieldPrime);
+    if (k1_neg) P1.y = mod_sub_k1(BigInt(0), P1.y);
+    if (k2_neg) P2.y = mod_sub_k1(BigInt(0), P2.y);
     
     return multi_multiply_128(P1, k1, P2, k2);
 }

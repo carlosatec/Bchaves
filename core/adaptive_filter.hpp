@@ -54,22 +54,27 @@ public:
     // Busca em Lote (SIMD-Optimized)
     void lookup_batch(const uint8_t* hash160_batch, bool* results, size_t count) const;
 
+    // Codificação determinística para inteiros uint64_t (com mistura SplitMix64 para evitar colapso de zeros)
+    static inline void encode_u64(uint64_t val, uint8_t out[20]) noexcept {
+        uint64_t h = val * 0x9e3779b97f4a7c15ULL;
+        h ^= h >> 30;
+        h *= 0xbf58476d1ce4e5b9ULL;
+        h ^= h >> 27;
+        std::memset(out, 0, 20);
+        std::memcpy(out, &val, 8);
+        std::memcpy(out + 8, &h, 8);
+    }
+
     // Sobrecargas para uint64_t (com mistura SplitMix64 para evitar colapso de zeros)
     bool insert(uint64_t val) {
-        uint64_t h = val * 0x9e3779b97f4a7c15ULL;
-        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
-        uint8_t buf[20] = {0};
-        std::memcpy(buf, &val, 8);
-        std::memcpy(buf + 8, &h, 8);
+        uint8_t buf[20];
+        encode_u64(val, buf);
         return insert(buf);
     }
 
     bool lookup(uint64_t val) const {
-        uint64_t h = val * 0x9e3779b97f4a7c15ULL;
-        h ^= h >> 30; h *= 0xbf58476d1ce4e5b9ULL; h ^= h >> 27;
-        uint8_t buf[20] = {0};
-        std::memcpy(buf, &val, 8);
-        std::memcpy(buf + 8, &h, 8);
+        uint8_t buf[20];
+        encode_u64(val, buf);
         return lookup(buf);
     }
 

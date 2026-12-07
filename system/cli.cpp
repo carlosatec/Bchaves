@@ -142,8 +142,11 @@ void parse_common_flag(const std::string& arg, int argc, char** argv, int& index
         std::cout << ", L3=" << (hw.l3_cache / (1024*1024)) << "MB\n";
         
         std::uint64_t ram_gb = hw.ram_total / (1024 * 1024 * 1024);
-        std::cout << "    Memory: " << ram_gb << "GB DDR" << hw.memory_gen;
-        std::cout << " (Channels: " << hw.memory_channels << ")\n";
+        std::uint64_t avail_gb = hw.ram_available / (1024 * 1024 * 1024);
+        std::cout << "    Memory: " << ram_gb << "GB (Free: " << avail_gb << "GB)";
+        if (hw.memory_gen > 0) std::cout << " DDR" << hw.memory_gen;
+        if (hw.memory_channels > 0) std::cout << " (Channels: " << hw.memory_channels << ")";
+        std::cout << "\n";
         std::cout << "    Features: " << hw.isa_level;
         if (hw.features & cpu_ssse3) std::cout << ", SSSE3";
         if (hw.features & cpu_sse4) std::cout << ", SSE4";
@@ -152,6 +155,7 @@ void parse_common_flag(const std::string& arg, int argc, char** argv, int& index
         if (hw.features & cpu_avx512) std::cout << ", AVX512";
         if (hw.features & cpu_sha_ni) std::cout << ", SHA-NI";
         if (hw.features & cpu_bmi2) std::cout << ", BMI2";
+        if (hw.features & cpu_adx) std::cout << ", ADX";
         if (hw.features & cpu_neon) std::cout << ", NEON";
         std::cout << "\n";
         

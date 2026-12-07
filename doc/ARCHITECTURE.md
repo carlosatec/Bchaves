@@ -53,7 +53,7 @@ The core layer provides low-level cryptographic primitives with no external depe
 Located in `core/secp256k1.cpp`, `core/secp256k1.hpp`, `core/secp256k1_fleet.hpp`, `core/secp256k1_reduce.hpp`, and `core/secp256k1-{sse4,avx2,avx512,arm64}.hpp`:
 
 - **BigInt**: 256-bit unsigned integer implementation using 4x64-bit limbs.
-- **Point Operations**: Jacobian coordinates for efficient point addition and doubling, plus Montgomery batch inversion (`batch_mod_inv_k1`).
+- **Point Operations**: Jacobian coordinates and Pure-Affine batching with Montgomery batch inversion (`batch_mod_inv_k1`), single-pass Crandall reduction (`0x1000003D1ULL`), inline `mod_add_k1`/`mod_sub_k1`, and x86-64 `mulx`/`adcx`/`adox` (`__BMI2__ && __ADX__` inline + `[[gnu::noinline]] __attribute__((target("bmi2,adx")))` batch dispatch with automatic portable `__int128` fallback).
 - **SIMD Fleet Kernels**: Vectorized 2-lane (`SSE4.1`, `ARM64 NEON`), 4-lane (`AVX2`), and 8-lane (`AVX-512`) Jacobian addition using exact Crandall modular reduction ($2^{256} \equiv 2^{32} + 977 \pmod p$) and branchless 64-bit carry/borrow propagation.
 - **GLV Endomorphism**: Implements the Gallant-Vanstone-Zyazin algorithm with exact 512-bit Babai rounding to split scalars into $k_1$ and $k_2$ components, achieving ~2x speedup in scalar multiplication.
 - **Backend Selection**: Runtime selection between:
@@ -79,7 +79,7 @@ Located in `core/adaptive_filter.cpp` and `core/adaptive_filter.hpp`:
   - `core/adaptive_filter_sse4.cpp`: 128-bit SSE4.2 parallel matching.
   - `core/adaptive_filter_neon.cpp`: 128-bit NEON parallel matching for ARM64.
 - **Zero-Cost Hashing**: Leverages HASH160 bits directly for fingerprints and indices, removing additional CPU cycles for hashing targets.
-- **Batch Lookup**: Processes targets in batches (e.g., 8 items) to maximize SIMD register utilization and cache locality.
+- **Batch Lookup**: Processes targets in batches (e.g., 64 items in `address`, 256 lanes in `bsgs` via `encode_u64`) to maximize SIMD register utilization and cache locality.
 - **Cache-Line Alignment**: Memory is aligned to 64-byte boundaries to prevent false sharing and ensure single-access bucket reads.
 
 ---
@@ -98,7 +98,7 @@ The engine layer orchestrates search algorithms and target matching.
 
 ### Kangaroo Fleet & Trap Persistence (`engine/kangaroo.cpp`)
 
-- **Pure-Affine Fleet Model**: Each worker runs 512 affine kangaroos (`kFleetSize = 512`) batched through a single Montgomery inversion (`batch_mod_inv_k1`, ~6 mults/hop), with van Oorschot-Wiener distributed initialization and `gcd = 1` mixed-parity jump tables.
+- **Pure-Affine Fleet Model**: Each worker runs 512 affine kangaroos (`kFleetSize = 512`) batched through a single Montgomery inversion (`batch_mod_inv_k1`, ~6 mults/hop) using `mod_sub_k1` and conditional `add_dist_lazy` distance updates, with van Oorschot-Wiener distributed initialization and `gcd = 1` mixed-parity jump tables.
 - **Range-Adaptive Scaling**: Jump table exponents and Distinguished Point bit masks automatically scale to the target range width (`mod_add` mod `kCurveOrder`).
 - **RAM + Disk Collision Lookup**: Distinguished points are buffered in thread-local 64-entry queues (flushed amortised every 32 iterations or when full), filtered via `AdaptiveCuckooFilter`, stored in 64 sharded 64-byte `TrapTable`s (`core/hash_table.hpp` with SplitMix64 DP hashing), and merged atomically (`.tmp` + rename/`MoveFileExA`) to sorted `TRAP_VERSION = 4` shard files bound to `range_start`, `range_end`, and `target_y` (`mmap` on POSIX / `CreateFileMappingA` on Windows).
 
@@ -120,18 +120,18 @@ The engine layer orchestrates search algorithms and target matching.
 
 Platform-specific utilities and runtime infrastructure.
 
-### Hardware Detection (`system/hardware.cpp`) - Phase 6 Enhanced
+### Hardware Detection (`system/hardware.cpp`) - Phase 17 Hardened
 
-The hardware detection module provides comprehensive CPU and system profiling:
+The hardware detection module provides cached, topology-aware CPU and system profiling (`std::call_once` cache with live `ram_available` refresh):
 
-- **CPU Brand Detection**: Parses CPU vendor (Intel, AMD, ARM), family (Core i7, Ryzen 7, Cortex-A, Apple M1/M2/M3), and model number.
-- **Feature Detection**: Identifies available SIMD instructions via CPUID:
-  - x86: SSSE3, SSE4, AVX, AVX2, AVX512, SHA-NI, BMI2
+- **CPU Brand Detection**: Parses CPU vendor (Intel, AMD, ARM), modern families (`Core Ultra`, `EPYC`, `Threadripper`, `Apple M4`, `Neoverse`, `Cortex-A`, `Ryzen`), and model number, using `sysctlbyname` on macOS and `sched_getaffinity` core caps on Linux.
+- **Feature Detection**: Identifies available ISA/crypto instructions via CPUID / OS helpers:
+  - x86: SSSE3, SSE4, AVX, AVX2, AVX512, SHA-NI, BMI2, ADX
   - ARM64: NEON, AES, SHA2, PMULL
-- **Cache Detection**: Queries L1, L2, and L3 cache sizes using CPUID leaf 4.
+- **Cache Detection**: Queries L1, L2, and L3 cache sizes using CPUID leaf 4 (`sysctlbyname` on macOS).
 - **Core Topology**: Detects physical cores, logical cores, and SMT/hyper-threading status.
 - **NUMA Detection**: Identifies multi-node NUMA configurations on servers.
-- **Memory Profiling**: Estimates total RAM, available RAM, memory channels, and DDR generation.
+- **Memory Profiling**: Reports total and free RAM, and detects memory channels/DDR generation (`0` when unknown without DMI).
 - **ISA Level Resolution**: Determines the highest available instruction set (SSSE3 → SSE4 → AVX → AVX2 → AVX512, or NEON for ARM).
 
 ### ISA-Aware Auto-Tune (`system/hardware.cpp`)
@@ -215,9 +215,9 @@ The project uses a **Makefile-based build system** with modular compilation:
   - `make address` - Build address engine only
   - `make bsgs` - Build BSGS engine only
   - `make kangaroo` - Build Kangaroo engine only
-  - `make test` - Build and run all 5 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`)
+  - `make test` - Build and run all 6 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`, `test_crypto_arm64`)
   - `make debug` - Build engines with `-g -O0 -DDEBUG`
-  - `make asan` - Build and run all 5 test suites under AddressSanitizer + UndefinedBehaviorSanitizer
+  - `make asan` - Build and run all 6 test suites under AddressSanitizer + UndefinedBehaviorSanitizer
   - `make verify-formal` - Run optional offline Lean 4 formal proofs in `formal/` (zero runtime overhead)
 
 ---

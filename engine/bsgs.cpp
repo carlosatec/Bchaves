@@ -325,28 +325,57 @@ int run_bsgs(const bchaves::system::BsgsOptions& options) {
         uint64_t j = resume_j + tid;
         thread_next_j[tid].store(j, std::memory_order_relaxed);
 
+        static constexpr size_t kGiantSubLanes = 256;
+        const size_t active_lanes = static_cast<size_t>(
+            std::min<uint64_t>(kGiantSubLanes, ((j_end - j) / num_threads) + 1ULL));
+
         bchaves::core::Secp256k1Point current_giant_affine = target_y;
         if (j > 0) {
-            bchaves::core::Secp256k1Point skip_p = bchaves::core::secp256k1_multiply(bchaves::core::BigInt(j) * step_size);
+            bchaves::core::Secp256k1Point skip_p =
+                bchaves::core::secp256k1_multiply(bchaves::core::BigInt(j) * step_size);
             if (!skip_p.infinity) {
-                skip_p.y = bchaves::core::mod_sub(bchaves::core::BigInt(0), skip_p.y, bchaves::core::kFieldPrime);
+                skip_p.y = bchaves::core::mod_sub_k1(bchaves::core::BigInt(0), skip_p.y);
                 current_giant_affine = bchaves::core::secp256k1_add(current_giant_affine, skip_p);
             }
         }
 
-        bchaves::core::PointJacobian current_giant_jac = current_giant_affine.infinity
+        bchaves::core::BigInt single_stride_val = step_size;
+        bchaves::core::mul_small_in_place(single_stride_val, num_threads);
+        bchaves::core::Secp256k1Point single_stride_jump =
+            bchaves::core::secp256k1_multiply(single_stride_val);
+        if (!single_stride_jump.infinity) {
+            single_stride_jump.y =
+                bchaves::core::mod_sub_k1(bchaves::core::BigInt(0), single_stride_jump.y);
+        }
+
+        bchaves::core::BigInt batch_stride_val = step_size;
+        bchaves::core::mul_small_in_place(
+            batch_stride_val,
+            static_cast<uint32_t>(num_threads * kGiantSubLanes));
+        bchaves::core::Secp256k1Point stride_jump =
+            bchaves::core::secp256k1_multiply(batch_stride_val);
+        if (!stride_jump.infinity) {
+            stride_jump.y = bchaves::core::mod_sub_k1(bchaves::core::BigInt(0), stride_jump.y);
+        }
+
+        std::vector<bchaves::core::PointJacobian> init_jac(active_lanes);
+        std::vector<bchaves::core::Secp256k1Point> lanes_aff(active_lanes);
+        std::vector<uint64_t> lane_j(active_lanes);
+        std::vector<bchaves::core::BigInt> dx(active_lanes);
+        std::vector<bchaves::core::BigInt> dx_scratch(active_lanes);
+        std::vector<uint8_t> fp_batch(active_lanes * 20);
+        std::vector<uint8_t> fp_hits_u8(active_lanes);
+        static_assert(sizeof(bool) == 1, "bool must be 1 byte for lookup_batch buffer");
+
+        bchaves::core::PointJacobian cur_jac = current_giant_affine.infinity
             ? bchaves::core::PointJacobian{0, 0, 0}
             : bchaves::core::to_jacobian(current_giant_affine.x, current_giant_affine.y);
-
-        bchaves::core::BigInt big_jump_val = step_size;
-        bchaves::core::mul_small_in_place(big_jump_val, num_threads);
-        bchaves::core::Secp256k1Point big_jump = bchaves::core::secp256k1_multiply(big_jump_val);
-        big_jump.y = bchaves::core::mod_sub(bchaves::core::BigInt(0), big_jump.y, bchaves::core::kFieldPrime);
-
-        static constexpr size_t kGiantBatch = 2048;
-        std::vector<bchaves::core::PointJacobian> batch_gj(kGiantBatch);
-        std::vector<bchaves::core::Secp256k1Point> batch_ga(kGiantBatch);
-        std::vector<uint64_t> batch_j(kGiantBatch);
+        for (size_t l = 0; l < active_lanes; ++l) {
+            init_jac[l] = cur_jac;
+            lane_j[l] = j + static_cast<uint64_t>(l) * num_threads;
+            cur_jac = bchaves::core::add_points_mixed(cur_jac, single_stride_jump);
+        }
+        bchaves::core::batch_normalize(init_jac.data(), lanes_aff.data(), active_lanes);
 
         auto try_candidate = [&](const bchaves::core::BigInt& candidate) -> bool {
             if (candidate >= range_start && candidate <= range_end && matches_target(candidate, target_y)) {
@@ -360,38 +389,32 @@ int run_bsgs(const bchaves::system::BsgsOptions& options) {
             return false;
         };
 
-        while (!found.load(std::memory_order_relaxed) && !g_interrupt_requested) {
-            std::size_t batch_count = 0;
-            for (; batch_count < kGiantBatch && j <= j_end; ++batch_count) {
-                batch_gj[batch_count] = current_giant_jac;
-                batch_j[batch_count] = j;
-                current_giant_jac = bchaves::core::add_points_mixed(current_giant_jac, big_jump);
-                if (j_end < num_threads || j > j_end - num_threads) {
-                    j = j_end + 1ULL;
-                } else {
-                    j += num_threads;
-                }
-            }
-            if (batch_count == 0) {
-                thread_next_j[tid].store(j_end + 1ULL, std::memory_order_release);
-                return;
-            }
+        const uint64_t stride_j = static_cast<uint64_t>(kGiantSubLanes) * num_threads;
+        size_t live_lanes = active_lanes;
 
-            bchaves::core::batch_normalize(batch_gj.data(), batch_ga.data(), batch_count);
+        while (!found.load(std::memory_order_relaxed) && !g_interrupt_requested && live_lanes > 0) {
+            bool* fp_hits = reinterpret_cast<bool*>(fp_hits_u8.data());
+            for (size_t l = 0; l < live_lanes; ++l) {
+                bchaves::core::AdaptiveCuckooFilter::encode_u64(
+                    lanes_aff[l].x.limbs[0], fp_batch.data() + l * 20);
+            }
+            filter.lookup_batch(fp_batch.data(), fp_hits, live_lanes);
 
-            for (size_t k = 0; k < batch_count; ++k) {
-                const bchaves::core::BigInt j_base = bchaves::core::BigInt(batch_j[k]) * step_size;
-                if (batch_ga[k].infinity) {
+            for (size_t l = 0; l < live_lanes; ++l) {
+                if (lanes_aff[l].infinity) {
+                    const bchaves::core::BigInt j_base = bchaves::core::BigInt(lane_j[l]) * step_size;
                     if (try_candidate(j_base)) return;
                     continue;
                 }
+                if (!fp_hits[l]) continue;
 
-                const uint64_t h = batch_ga[k].x.limbs[0];
-                if (filter.lookup(h)) {
-                    const auto& st = shards[h & 15ULL].table;
-                    const Entry probe{batch_ga[k].x, 0};
-                    auto it = std::lower_bound(st.begin(), st.end(), probe);
-                    while (it != st.end() && it->x == batch_ga[k].x) {
+                const uint64_t h = lanes_aff[l].x.limbs[0];
+                const auto& st = shards[h & 15ULL].table;
+                const Entry probe{lanes_aff[l].x, 0};
+                auto it = std::lower_bound(st.begin(), st.end(), probe);
+                if (it != st.end() && it->x == lanes_aff[l].x) {
+                    const bchaves::core::BigInt j_base = bchaves::core::BigInt(lane_j[l]) * step_size;
+                    while (it != st.end() && it->x == lanes_aff[l].x) {
                         const bchaves::core::BigInt i_val(it->index);
                         if (try_candidate(j_base + i_val)) return;
                         if (j_base >= i_val && try_candidate(j_base - i_val)) return;
@@ -399,8 +422,53 @@ int run_bsgs(const bchaves::system::BsgsOptions& options) {
                     }
                 }
             }
+
+            giant_count.fetch_add(live_lanes, std::memory_order_relaxed);
+            if (j_end < stride_j || j > j_end - stride_j) {
+                j = j_end + 1ULL;
+                thread_next_j[tid].store(j, std::memory_order_release);
+                return;
+            }
+            j += stride_j;
             thread_next_j[tid].store(j, std::memory_order_release);
-            giant_count.fetch_add(batch_count, std::memory_order_relaxed);
+
+            size_t next_live = 0;
+            for (size_t l = 0; l < live_lanes; ++l) {
+                if (lane_j[l] > j_end - stride_j) break;
+                lane_j[l] += stride_j;
+                ++next_live;
+            }
+            live_lanes = next_live;
+            if (live_lanes == 0) break;
+
+            if (!stride_jump.infinity) {
+                for (size_t l = 0; l < live_lanes; ++l) {
+                    dx[l] = lanes_aff[l].infinity
+                        ? bchaves::core::BigInt(0)
+                        : bchaves::core::mod_sub_k1(lanes_aff[l].x, stride_jump.x);
+                }
+                bchaves::core::batch_mod_inv_k1(dx.data(), live_lanes, dx_scratch.data());
+
+                for (size_t l = 0; l < live_lanes; ++l) {
+                    if (lanes_aff[l].infinity || dx[l].is_zero()) {
+                        lanes_aff[l] = bchaves::core::secp256k1_add(lanes_aff[l], stride_jump);
+                    } else {
+                        const bchaves::core::BigInt dy =
+                            bchaves::core::mod_sub_k1(lanes_aff[l].y, stride_jump.y);
+                        const bchaves::core::BigInt s = bchaves::core::mod_mul_k1(dy, dx[l]);
+                        const bchaves::core::BigInt nx = bchaves::core::mod_sub_k1(
+                            bchaves::core::mod_sub_k1(
+                                bchaves::core::mod_square_k1(s), lanes_aff[l].x),
+                            stride_jump.x);
+                        const bchaves::core::BigInt ny = bchaves::core::mod_sub_k1(
+                            bchaves::core::mod_mul_k1(
+                                s, bchaves::core::mod_sub_k1(lanes_aff[l].x, nx)),
+                            lanes_aff[l].y);
+                        lanes_aff[l].x = nx;
+                        lanes_aff[l].y = ny;
+                    }
+                }
+            }
         }
     };
 

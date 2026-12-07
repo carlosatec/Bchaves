@@ -10,6 +10,8 @@
 #include "core/secp256k1-avx512.hpp"
 #include "core/secp256k1-arm64.hpp"
 #include "core/secp256k1_fleet.hpp"
+#include "core/adaptive_filter.hpp"
+#include "system/hardware.hpp"
 
 #include <cassert>
 #include <cstdint>
@@ -355,6 +357,22 @@ int main() {
 #if defined(__aarch64__) && defined(__ARM_NEON)
     test_arm64_differential();
 #endif
+    {
+        auto hw = bchaves::system::detect_hardware();
+        bchaves::core::AdaptiveCuckooFilter f(128, hw);
+        uint8_t batch[12 * 20];
+        bool results[12]{};
+        for (uint64_t i = 0; i < 6; ++i) {
+            assert(f.insert(1000ULL + i * 7ULL));
+        }
+        for (uint64_t i = 0; i < 6; ++i) {
+            bchaves::core::AdaptiveCuckooFilter::encode_u64(1000ULL + i * 7ULL, batch + i * 20);
+            bchaves::core::AdaptiveCuckooFilter::encode_u64(999900ULL + i * 13ULL, batch + (6 + i) * 20);
+        }
+        f.lookup_batch(batch, results, 12);
+        for (size_t i = 0; i < 6; ++i) assert(results[i]);
+        std::cout << "[*] Testing AdaptiveCuckooFilter::encode_u64 batch lookup... PASSED\n";
+    }
     std::cout << "\n[+] ALL COMPILED SIMD KERNELS VALIDATED AGAINST SCALAR\n";
     return 0;
 }

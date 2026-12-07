@@ -65,6 +65,7 @@ enum CPUFeature : std::uint32_t {
     cpu_neon = 1u << 7u,
     cpu_aes = 1u << 8u,
     cpu_pmull = 1u << 9u,
+    cpu_adx = 1u << 10u,
 };
 
 struct TargetEntry {

@@ -143,6 +143,61 @@ BigInt mod_sub(const BigInt& a, const BigInt& b, const BigInt& p);
 BigInt mod_mul(const BigInt& a, const BigInt& b, const BigInt& p);
 BigInt mod_mul_k1(const BigInt& a, const BigInt& b);
 BigInt mod_square_k1(const BigInt& a);
+
+// Fast field addition/subtraction modulo P = 2^256 - 0x1000003D1 (assumes a, b < P).
+inline BigInt mod_add_k1(const BigInt& a, const BigInt& b) {
+    constexpr std::uint64_t kC = 0x1000003D1ULL;
+    BigInt out;
+    unsigned __int128 sum = static_cast<unsigned __int128>(a.limbs[0]) + b.limbs[0];
+    out.limbs[0] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + a.limbs[1] + b.limbs[1];
+    out.limbs[1] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + a.limbs[2] + b.limbs[2];
+    out.limbs[2] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + a.limbs[3] + b.limbs[3];
+    out.limbs[3] = static_cast<std::uint64_t>(sum);
+    const std::uint64_t carry = static_cast<std::uint64_t>(sum >> 64u);
+
+    const bool ge_p =
+        (out.limbs[3] == 0xFFFFFFFFFFFFFFFFULL && out.limbs[2] == 0xFFFFFFFFFFFFFFFFULL &&
+         out.limbs[1] == 0xFFFFFFFFFFFFFFFFULL && out.limbs[0] >= 0xFFFFFFFEFFFFFC2FULL);
+    if (carry != 0 || ge_p) {
+        unsigned __int128 adj = static_cast<unsigned __int128>(out.limbs[0]) + kC;
+        out.limbs[0] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + out.limbs[1];
+        out.limbs[1] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + out.limbs[2];
+        out.limbs[2] = static_cast<std::uint64_t>(adj);
+        out.limbs[3] += static_cast<std::uint64_t>(adj >> 64u);
+    }
+    return out;
+}
+
+inline BigInt mod_sub_k1(const BigInt& a, const BigInt& b) {
+    constexpr std::uint64_t kC = 0x1000003D1ULL;
+    BigInt out;
+    std::uint64_t borrow = 0;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint64_t ai = a.limbs[i];
+        const std::uint64_t bi = b.limbs[i];
+        const std::uint64_t d1 = ai - bi;
+        const std::uint64_t b1 = (ai < bi) ? 1ULL : 0ULL;
+        const std::uint64_t d2 = d1 - borrow;
+        const std::uint64_t b2 = (d1 < borrow) ? 1ULL : 0ULL;
+        out.limbs[i] = d2;
+        borrow = b1 | b2;
+    }
+    if (borrow != 0) {
+        std::uint64_t b_limb = (out.limbs[0] < kC) ? 1ULL : 0ULL;
+        out.limbs[0] -= kC;
+        for (int i = 1; i < 4 && b_limb != 0; ++i) {
+            const std::uint64_t prev = out.limbs[i];
+            out.limbs[i] = prev - b_limb;
+            b_limb = (prev < b_limb) ? 1ULL : 0ULL;
+        }
+    }
+    return out;
+}
 bool mul_small_in_place(BigInt& value, std::uint32_t multiplier);
 std::string to_hex(const std::vector<std::uint8_t>& data);
 

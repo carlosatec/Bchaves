@@ -145,6 +145,10 @@ bool load_targets(const std::filesystem::path& path, AddressMatcher& matcher, co
         }
     }
     std::sort(matcher.hashes.begin(), matcher.hashes.end());
+    if (matcher.hashes.size() == 1) {
+        matcher.single_target = true;
+        std::memcpy(&matcher.single_target_prefix, matcher.hashes[0].data(), 8);
+    }
     std::cout << "[+] Alvos (Hash160): " << matcher.hashes.size() << " [Lookup O(log N) ativado]\n";
     return !matcher.hashes.empty();
 }
@@ -206,6 +210,7 @@ void run_hybrid_worker(
     const bchaves::core::BigInt batch_step(kBatch);
 
     static bchaves::core::Secp256k1Point Gn[kHalfBatch];
+    static bchaves::core::BigInt Gn_neg_y[kHalfBatch];
     static bchaves::core::Secp256k1Point _2Gn;
     static std::once_flag init_gn;
     std::call_once(init_gn, [&](){
@@ -216,18 +221,32 @@ void run_hybrid_worker(
             j = bchaves::core::add_points_mixed(j, G);
         }
         bchaves::core::batch_normalize(g_batch, Gn, kHalfBatch);
-        
+        for (size_t i = 0; i < kHalfBatch; ++i) {
+            Gn_neg_y[i] = bchaves::core::mod_sub_k1(bchaves::core::BigInt(0), Gn[i].y);
+        }
+
         bchaves::core::PointJacobian j_step = bchaves::core::to_jacobian(bG.x, bG.y);
         bchaves::core::batch_normalize(&j_step, &_2Gn, 1);
     });
 
     const bool do_compress = options.type == bchaves::system::SearchType::compress || options.type == bchaves::system::SearchType::both;
     const bool do_uncompress = options.type == bchaves::system::SearchType::uncompress || options.type == bchaves::system::SearchType::both;
-    const bool calculate_y = do_uncompress;
+    const bool dual_sign = (options.bits == 256);
 
     bchaves::core::Secp256k1Point batch_affine[8];
     uint32_t batch_offsets[8];
     int batch_count = 0;
+
+    static constexpr int kHashAccumCap = 64;
+    struct HashMeta {
+        uint32_t offset;
+        uint8_t endo_variant;
+        bool checked_is_odd;
+        bool base_y_is_odd;
+    };
+    alignas(32) std::uint8_t accum_hashes[kHashAccumCap][20];
+    HashMeta accum_meta[kHashAccumCap];
+    int accum_count = 0;
 
     std::uint8_t batch_sha_out[8][32];
     std::uint8_t batch_ripemd_out[8][20];
@@ -294,34 +313,72 @@ void run_hybrid_worker(
                 static_cast<uint32_t>(std::min<uint64_t>(kBatch, chunk_key_count - done));
 
             for(size_t i=0; i<kHalfBatch; ++i) {
-                dx[i] = bchaves::core::mod_sub(Gn[i].x, startP.x, bchaves::core::kFieldPrime);
+                dx[i] = bchaves::core::mod_sub_k1(Gn[i].x, startP.x);
             }
-            dx[kHalfBatch] = bchaves::core::mod_sub(_2Gn.x, startP.x, bchaves::core::kFieldPrime);
+            dx[kHalfBatch] = bchaves::core::mod_sub_k1(_2Gn.x, startP.x);
             
             bchaves::core::batch_mod_inv_k1(dx.data(), kHalfBatch + 1, dx_inv.data());
 
-            auto check_batch_fn = [&](const bchaves::core::Secp256k1Point* pts, int lane_count, int endo_variant) {
-                bchaves::core::BigInt lambda_factor;
-                if (endo_variant == 0) lambda_factor = 1;
-                else if (endo_variant == 1) lambda_factor = bchaves::core::kGLV_Lambda;
-                else if (endo_variant == 2) lambda_factor = bchaves::core::kGLV_Lambda2;
+            auto report_candidate_match = [&](const uint8_t* hash20, const HashMeta& meta) {
+                std::lock_guard<std::mutex> lock(found_mutex);
+                if (found.load()) return;
+                (void)hash20;
+                bchaves::core::BigInt match_key = cur_key + bchaves::core::BigInt(meta.offset);
+                if (meta.endo_variant == 1) {
+                    match_key = bchaves::core::mod_mul(match_key, bchaves::core::kGLV_Lambda, bchaves::core::kCurveOrder);
+                } else if (meta.endo_variant == 2) {
+                    match_key = bchaves::core::mod_mul(match_key, bchaves::core::kGLV_Lambda2, bchaves::core::kCurveOrder);
+                }
 
-                // Pre-serialize X once for all valid lanes (and pad unused lanes)
+                if (meta.endo_variant == 0) {
+                    if (meta.base_y_is_odd != meta.checked_is_odd) {
+                        match_key = bchaves::core::kCurveOrder - match_key;
+                    }
+                } else {
+                    bchaves::core::Secp256k1Point pub = bchaves::core::secp256k1_multiply(match_key);
+                    if (pub.y.is_odd() != meta.checked_is_odd) {
+                        match_key = bchaves::core::kCurveOrder - match_key;
+                    }
+                }
+
+                bchaves::core::derive_key_info(match_key, found_key);
+                found = true;
+            };
+
+            auto flush_hashes = [&]() {
+                if (accum_count <= 0) return;
+                bool filter_results[kHashAccumCap];
+                if (matcher.filter) {
+                    matcher.filter->lookup_batch(accum_hashes[0], filter_results, static_cast<size_t>(accum_count));
+                }
+                for (int i = 0; i < accum_count; ++i) {
+                    if (matcher.filter && !filter_results[i]) continue;
+                    std::array<uint8_t, 20> current_hash;
+                    std::memcpy(current_hash.data(), accum_hashes[i], 20);
+                    if (std::binary_search(matcher.hashes.begin(), matcher.hashes.end(), current_hash)) {
+                        report_candidate_match(accum_hashes[i], accum_meta[i]);
+                    }
+                }
+                accum_count = 0;
+            };
+
+            auto check_batch_fn = [&](const bchaves::core::Secp256k1Point* pts, int lane_count, uint8_t endo_variant) {
                 for (int u = 0; u < lane_count; ++u) {
                     bchaves::core::store_bigint_be32(pts[u].x.limbs.data(), pub_bufs[u] + 1);
                 }
 
-                auto hash_and_check = [&](bool is_compress, int parity_override) {
+                auto hash_and_check = [&](bool is_compress, bool negate_y) {
                     const size_t p_len = is_compress ? 33 : 65;
                     for (int u = 0; u < lane_count; ++u) {
+                        const bool y_odd = pts[u].y.is_odd();
+                        const bool use_odd = negate_y ? !y_odd : y_odd;
                         if (is_compress) {
-                            pub_bufs[u][0] = static_cast<std::uint8_t>(parity_override);
+                            pub_bufs[u][0] = use_odd ? 0x03 : 0x02;
                         } else {
                             pub_bufs[u][0] = 0x04;
-                            bchaves::core::BigInt y_val = pts[u].y;
-                            if (parity_override == 3) {
-                                y_val = bchaves::core::mod_sub(bchaves::core::kFieldPrime, y_val, bchaves::core::kFieldPrime);
-                            }
+                            bchaves::core::BigInt y_val = negate_y
+                                ? bchaves::core::mod_sub_k1(bchaves::core::BigInt(0), pts[u].y)
+                                : pts[u].y;
                             bchaves::core::store_bigint_be32(y_val.limbs.data(), pub_bufs[u] + 33);
                         }
                     }
@@ -333,55 +390,47 @@ void run_hybrid_worker(
                     bchaves::core::Sha256::hash8(data_ptr, p_len, sha_ptr);
                     bchaves::core::ripemd160_batch8(sha_in_ptr, 32, ripemd_ptr);
 
-                    bool filter_results[8] = {true, true, true, true, true, true, true, true};
-                    if (matcher.filter) {
-                        matcher.filter->lookup_batch(batch_ripemd_out[0], filter_results, 8);
-                    }
-
-                    for (int u = 0; u < lane_count; ++u) {
-                        if (matcher.filter && !filter_results[u]) continue;
-
-                        std::array<uint8_t, 20> current_hash;
-                        std::memcpy(current_hash.data(), batch_ripemd_out[u], 20);
-
-                        if (std::binary_search(matcher.hashes.begin(), matcher.hashes.end(), current_hash)) {
-                            std::lock_guard<std::mutex> lock(found_mutex);
-                            if (!found.load()) {
-                                bchaves::core::BigInt match_key = cur_key + bchaves::core::BigInt(batch_offsets[u]);
-
-                                if (endo_variant != 0) {
-                                    match_key = bchaves::core::mod_mul(match_key, lambda_factor, bchaves::core::kCurveOrder);
+                    if (matcher.single_target) {
+                        for (int u = 0; u < lane_count; ++u) {
+                            std::uint64_t pfx = 0;
+                            std::memcpy(&pfx, batch_ripemd_out[u], 8);
+                            if (__builtin_expect(pfx == matcher.single_target_prefix, 0)) {
+                                if (std::memcmp(batch_ripemd_out[u], matcher.hashes[0].data(), 20) == 0) {
+                                    const bool y_odd = pts[u].y.is_odd();
+                                    const HashMeta meta{
+                                        batch_offsets[u],
+                                        endo_variant,
+                                        negate_y ? !y_odd : y_odd,
+                                        y_odd};
+                                    report_candidate_match(batch_ripemd_out[u], meta);
                                 }
-
-                                const bool checked_is_odd = is_compress
-                                    ? (parity_override == 0x03)
-                                    : (parity_override == 3 ? !pts[u].y.is_odd() : pts[u].y.is_odd());
-
-                                if (endo_variant == 0 && calculate_y) {
-                                    if (pts[u].y.is_odd() != checked_is_odd) {
-                                        match_key = bchaves::core::kCurveOrder - match_key;
-                                    }
-                                } else {
-                                    bchaves::core::Secp256k1Point pub = bchaves::core::secp256k1_multiply(match_key);
-                                    if (pub.y.is_odd() != checked_is_odd) {
-                                        match_key = bchaves::core::kCurveOrder - match_key;
-                                    }
-                                }
-
-                                bchaves::core::derive_key_info(match_key, found_key);
-                                found = true;
                             }
                         }
+                        return;
+                    }
+
+                    if (accum_count + lane_count > kHashAccumCap) {
+                        flush_hashes();
+                    }
+                    for (int u = 0; u < lane_count; ++u) {
+                        const bool y_odd = pts[u].y.is_odd();
+                        std::memcpy(accum_hashes[accum_count], batch_ripemd_out[u], 20);
+                        accum_meta[accum_count] = HashMeta{
+                            batch_offsets[u],
+                            endo_variant,
+                            negate_y ? !y_odd : y_odd,
+                            y_odd};
+                        ++accum_count;
                     }
                 };
 
                 if (do_compress) {
-                    hash_and_check(true, 0x02);
-                    hash_and_check(true, 0x03);
+                    hash_and_check(true, false);
+                    if (dual_sign) hash_and_check(true, true);
                 }
                 if (do_uncompress) {
-                    hash_and_check(false, 2); // 2 means original Y
-                    hash_and_check(false, 3); // 3 means -Y
+                    hash_and_check(false, false);
+                    if (dual_sign) hash_and_check(false, true);
                 }
             };
 
@@ -422,42 +471,34 @@ void run_hybrid_worker(
 
             for(size_t i=0; i<kHalfBatch - 1; ++i) {
                 bchaves::core::BigInt dy, _s, _p, dyn;
-                
+
                 // pp = startP + Gn[i]
-                dy = bchaves::core::mod_sub(Gn[i].y, startP.y, bchaves::core::kFieldPrime);
+                dy = bchaves::core::mod_sub_k1(Gn[i].y, startP.y);
                 _s = bchaves::core::mod_mul_k1(dy, dx[i]);
                 _p = bchaves::core::mod_square_k1(_s);
-                bchaves::core::BigInt pp_x = bchaves::core::mod_sub(bchaves::core::mod_sub(_p, startP.x, bchaves::core::kFieldPrime), Gn[i].x, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt pp_y;
-                if (calculate_y) {
-                    pp_y = bchaves::core::mod_sub(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(Gn[i].x, pp_x, bchaves::core::kFieldPrime), _s), Gn[i].y, bchaves::core::kFieldPrime);
-                }
+                const bchaves::core::BigInt pp_x = bchaves::core::mod_sub_k1(bchaves::core::mod_sub_k1(_p, startP.x), Gn[i].x);
+                const bchaves::core::BigInt pp_y = bchaves::core::mod_sub_k1(
+                    bchaves::core::mod_mul_k1(bchaves::core::mod_sub_k1(Gn[i].x, pp_x), _s), Gn[i].y);
                 push_point(pp_x, pp_y, static_cast<uint32_t>(kHalfBatch + i + 1));
 
                 // pn = startP - Gn[i]
-                dyn = bchaves::core::mod_sub(bchaves::core::kFieldPrime, Gn[i].y, bchaves::core::kFieldPrime);
-                dyn = bchaves::core::mod_sub(dyn, startP.y, bchaves::core::kFieldPrime);
+                dyn = bchaves::core::mod_sub_k1(Gn_neg_y[i], startP.y);
                 _s = bchaves::core::mod_mul_k1(dyn, dx[i]);
                 _p = bchaves::core::mod_square_k1(_s);
-                bchaves::core::BigInt pn_x = bchaves::core::mod_sub(bchaves::core::mod_sub(_p, startP.x, bchaves::core::kFieldPrime), Gn[i].x, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt pn_y;
-                if (calculate_y) {
-                    pn_y = bchaves::core::mod_add(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(Gn[i].x, pn_x, bchaves::core::kFieldPrime), _s), Gn[i].y, bchaves::core::kFieldPrime);
-                }
+                const bchaves::core::BigInt pn_x = bchaves::core::mod_sub_k1(bchaves::core::mod_sub_k1(_p, startP.x), Gn[i].x);
+                const bchaves::core::BigInt pn_y = bchaves::core::mod_add_k1(
+                    bchaves::core::mod_mul_k1(bchaves::core::mod_sub_k1(Gn[i].x, pn_x), _s), Gn[i].y);
                 push_point(pn_x, pn_y, static_cast<uint32_t>(kHalfBatch - i - 1));
             }
 
             {
                 const size_t i = kHalfBatch - 1;
-                bchaves::core::BigInt dyn = bchaves::core::mod_sub(bchaves::core::kFieldPrime, Gn[i].y, bchaves::core::kFieldPrime);
-                dyn = bchaves::core::mod_sub(dyn, startP.y, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dyn, dx[i]);
-                bchaves::core::BigInt _p = bchaves::core::mod_square_k1(_s);
-                bchaves::core::BigInt pn_x = bchaves::core::mod_sub(bchaves::core::mod_sub(_p, startP.x, bchaves::core::kFieldPrime), Gn[i].x, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt pn_y;
-                if (calculate_y) {
-                    pn_y = bchaves::core::mod_add(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(Gn[i].x, pn_x, bchaves::core::kFieldPrime), _s), Gn[i].y, bchaves::core::kFieldPrime);
-                }
+                const bchaves::core::BigInt dyn = bchaves::core::mod_sub_k1(Gn_neg_y[i], startP.y);
+                const bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dyn, dx[i]);
+                const bchaves::core::BigInt _p = bchaves::core::mod_square_k1(_s);
+                const bchaves::core::BigInt pn_x = bchaves::core::mod_sub_k1(bchaves::core::mod_sub_k1(_p, startP.x), Gn[i].x);
+                const bchaves::core::BigInt pn_y = bchaves::core::mod_add_k1(
+                    bchaves::core::mod_mul_k1(bchaves::core::mod_sub_k1(Gn[i].x, pn_x), _s), Gn[i].y);
                 push_point(pn_x, pn_y, 0);
             }
 
@@ -465,6 +506,7 @@ void run_hybrid_worker(
                 process_batch(batch_count);
                 batch_count = 0;
             }
+            flush_hashes();
 
             if (found.load(std::memory_order_relaxed) || interrupt) break;
 
@@ -476,19 +518,20 @@ void run_hybrid_worker(
                     startP = next_p;
                 }
             } else {
-                bchaves::core::BigInt dy = bchaves::core::mod_sub(_2Gn.y, startP.y, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dy, dx[kHalfBatch]);
-                bchaves::core::BigInt _p = bchaves::core::mod_square_k1(_s);
-                bchaves::core::BigInt next_x = bchaves::core::mod_sub(bchaves::core::mod_sub(_p, startP.x, bchaves::core::kFieldPrime), _2Gn.x, bchaves::core::kFieldPrime);
-                bchaves::core::BigInt next_y = bchaves::core::mod_sub(bchaves::core::mod_mul_k1(bchaves::core::mod_sub(_2Gn.x, next_x, bchaves::core::kFieldPrime), _s), _2Gn.y, bchaves::core::kFieldPrime);
+                const bchaves::core::BigInt dy = bchaves::core::mod_sub_k1(_2Gn.y, startP.y);
+                const bchaves::core::BigInt _s = bchaves::core::mod_mul_k1(dy, dx[kHalfBatch]);
+                const bchaves::core::BigInt _p = bchaves::core::mod_square_k1(_s);
+                const bchaves::core::BigInt next_x = bchaves::core::mod_sub_k1(bchaves::core::mod_sub_k1(_p, startP.x), _2Gn.x);
+                const bchaves::core::BigInt next_y = bchaves::core::mod_sub_k1(
+                    bchaves::core::mod_mul_k1(bchaves::core::mod_sub_k1(_2Gn.x, next_x), _s), _2Gn.y);
                 startP.x = next_x;
                 startP.y = next_y;
             }
 
             cur_key += batch_step;
-            
-            uint64_t mult = 2;
-            if (options.type == bchaves::system::SearchType::both) mult = 4;
+
+            uint64_t mult = dual_sign ? 2 : 1;
+            if (options.type == bchaves::system::SearchType::both) mult *= 2;
             if (options.endomorphism) mult *= 3;
             total_keys_processed.fetch_add(valid_offsets_limit, std::memory_order_relaxed);
             total_checks_processed.fetch_add(static_cast<uint64_t>(valid_offsets_limit) * mult, std::memory_order_relaxed);

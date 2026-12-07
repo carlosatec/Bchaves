@@ -60,11 +60,11 @@ make asan
 ```
 
 ### Adding New Tests
-- **`tests/crypto_test.cpp`**: Scalar field arithmetic, addition-chain `mod_inv`, GLV decomposition, SHA-256/RIPEMD-160 batch kernels, Bech32/Base58 formats, `TrapTable`, CLI, and checkpoints.
-- **`tests/simd_test.cpp`**: Bit-for-bit differential verification of compiled SIMD kernels (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`, `Fleet`) against scalar reference.
+- **`tests/crypto_test.cpp`**: Scalar field arithmetic (`mod_add_k1`, `mod_sub_k1`, 1-pass `mod_mul_k1`/`mod_square_k1`, addition-chain `mod_inv`, `batch_mod_inv_k1`), GLV decomposition, SHA-256/RIPEMD-160 batch kernels, Bech32/Base58 formats, `TrapTable`, `detect_hardware()` caching, CLI contracts, and checkpoints.
+- **`tests/simd_test.cpp`**: Bit-for-bit differential verification of compiled SIMD kernels (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`, `Fleet`) and `AdaptiveCuckooFilter::encode_u64` against scalar reference.
 - **`tests/test_cuckoo_adaptive.cpp`**: `AdaptiveCuckooFilter` insertion, move semantics, batch lookup (`> 1024`), and small-set recall.
 - **`tests/stress_test.cpp`**: Concurrent `SIGINT` signal-handling safety.
-- **`tests/e2e_test.cpp`**: Deterministic end-to-end puzzle searches (`address` sequential/hybrid, `bsgs`, `kangaroo` 1-thread and multi-thread).
+- **`tests/e2e_test.cpp`**: Deterministic end-to-end puzzle searches (`address` sequential/hybrid with GLV even/odd-Y and multi-target batch, `bsgs` pure-affine multi-thread, `kangaroo` 1-thread/multi-thread and `kCurveOrder` wrap).
 - **`tests/test_crypto_arm64.cpp`**: ARM64 crypto dispatch and scalar fallback validation.
 
 ## 🚀 Performance Profiling

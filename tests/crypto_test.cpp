@@ -16,6 +16,7 @@
 #include "core/ripemd160.hpp"
 #include "system/checkpoint.hpp"
 #include "system/cli.hpp"
+#include "system/hardware.hpp"
 #include "system/targets.hpp"
 
 #include <cassert>
@@ -829,6 +830,98 @@ static void test_phase16_regressions() {
     }
 }
 
+static void test_phase17_optimizations() {
+    std::cout << "[*] test_phase17_optimizations\n";
+
+    // 1. Hardware detection cache idempotency & ADX/unknown memory contract
+    {
+        const auto hw1 = bchaves::system::detect_hardware();
+        const auto hw2 = bchaves::system::detect_hardware();
+        EXPECT(hw1.num_cores >= 1u && hw1.num_cores == hw2.num_cores,
+               "detect_hardware cores cached cleanly");
+        EXPECT(hw1.num_physical_cores >= 1u && hw1.num_physical_cores == hw2.num_physical_cores,
+               "detect_hardware physical cores cached cleanly");
+        EXPECT(hw1.features == hw2.features, "detect_hardware CPU feature mask stable");
+        EXPECT(hw1.ram_total == hw2.ram_total && hw2.ram_available > 0u,
+               "detect_hardware keeps static total RAM and live available RAM");
+        EXPECT(hw1.memory_gen == 0u || hw1.memory_gen >= 3u,
+               "detect_hardware memory_gen is 0 when unknown or >= DDR3");
+        EXPECT(hw1.memory_channels == 0u || hw1.memory_channels >= 1u,
+               "detect_hardware memory_channels is 0 when unknown or >= 1");
+    }
+
+    // 2. Differential validation for mod_add_k1, mod_sub_k1, mod_mul_k1, mod_square_k1, batch_mod_inv_k1
+    std::vector<BigInt> pool = {
+        BigInt(0),
+        BigInt(1),
+        BigInt(2),
+        BigInt(0x1000003D0ULL),
+        BigInt(0x1000003D1ULL),
+        BigInt(0xFFFFFFFFFFFFFFFFULL),
+        kFieldPrime - BigInt(1),
+        kFieldPrime - BigInt(2),
+    };
+    {
+        BigInt edge1, edge2;
+        edge1.limbs = {0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0xFFFFFFFFFFFFFFFFULL, 0ULL};
+        edge2.limbs = {0ULL, 0xFFFFFFFFFFFFFFFFULL, 0ULL, 0xFFFFFFFFFFFFFFFFULL};
+        pool.push_back(edge1);
+        pool.push_back(edge2);
+    }
+
+    std::uint64_t rng_state = 0x1700BEEFCAFECAFEULL;
+    auto next_u64 = [&]() -> std::uint64_t {
+        rng_state += 0x9E3779B97F4A7C15ULL;
+        std::uint64_t z = rng_state;
+        z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31u);
+    };
+    auto rand_fe = [&]() -> BigInt {
+        BigInt v;
+        do {
+            for (int i = 0; i < 4; ++i) v.limbs[i] = next_u64();
+        } while (v >= kFieldPrime);
+        return v;
+    };
+
+    bool add_sub_ok = true;
+    bool mul_sqr_ok = true;
+    for (std::size_t i = 0; i < 10000; ++i) {
+        const BigInt a = (i < pool.size()) ? pool[i] : rand_fe();
+        const BigInt b = (i < pool.size()) ? pool[(i * 7 + 3) % pool.size()] : rand_fe();
+
+        if (mod_add_k1(a, b) != mod_add(a, b, kFieldPrime)) add_sub_ok = false;
+        if (mod_sub_k1(a, b) != mod_sub(a, b, kFieldPrime)) add_sub_ok = false;
+        if (mod_mul_k1(a, b) != mod_mul(a, b, kFieldPrime)) mul_sqr_ok = false;
+        if (mod_square_k1(a) != mod_mul(a, a, kFieldPrime)) mul_sqr_ok = false;
+    }
+    EXPECT(add_sub_ok, "mod_add_k1/mod_sub_k1 match reference over 10,000 random & edge inputs");
+    EXPECT(mul_sqr_ok, "mod_mul_k1/mod_square_k1 (1-pass + BMI2/ADX) match reference over 10,000 inputs");
+
+    // 3. Batch inversion roundtrip with zero entries preserved
+    {
+        BigInt vals[16];
+        BigInt orig[16];
+        BigInt scratch[16];
+        for (int i = 0; i < 16; ++i) {
+            orig[i] = (i == 0 || i == 7) ? BigInt(0) : rand_fe();
+            vals[i] = orig[i];
+        }
+        batch_mod_inv_k1(vals, 16, scratch);
+        bool inv_ok = vals[0].is_zero() && vals[7].is_zero();
+        for (int i = 0; i < 16; ++i) {
+            if (!orig[i].is_zero() && mod_mul_k1(orig[i], vals[i]) != BigInt(1)) {
+                inv_ok = false;
+            }
+        }
+        EXPECT(inv_ok, "batch_mod_inv_k1 preserves zeros and yields multiplicative inverses");
+        const auto& binfo = secp256k1_backend_info();
+        EXPECT(binfo.name != nullptr && std::strlen(binfo.name) > 0u,
+               "secp256k1_backend_info reports valid backend name");
+    }
+}
+
 // ============================================================
 // Main
 // ============================================================
@@ -853,6 +946,7 @@ int main() {
     test_cli_contracts();
     test_checkpoint_roundtrip();
     test_phase16_regressions();
+    test_phase17_optimizations();
 
     std::cout << "\n=== Results: " << g_pass << " passed, " << g_fail << " failed ===\n";
     if (g_fail > 0) {

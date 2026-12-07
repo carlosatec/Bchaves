@@ -606,6 +606,33 @@ void dump_shards_to_disk(const std::string& trap_dir,
               << " armadilhas totais no disco (RAM + historico).\n";
 }
 
+inline void add_dist_lazy(bchaves::core::BigInt& dst, const bchaves::core::BigInt& delta) noexcept {
+    unsigned __int128 sum = static_cast<unsigned __int128>(dst.limbs[0]) + delta.limbs[0];
+    dst.limbs[0] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[1] + delta.limbs[1];
+    dst.limbs[1] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[2] + delta.limbs[2];
+    dst.limbs[2] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[3] + delta.limbs[3];
+    dst.limbs[3] = static_cast<std::uint64_t>(sum);
+    const std::uint64_t carry = static_cast<std::uint64_t>(sum >> 64u);
+
+    if (carry != 0) {
+        // 2^256 - kCurveOrder = 0x14551231950B75FC4402DA1732FC9BEBF
+        static constexpr std::uint64_t kNegN[3] = {
+            0x402DA1732FC9BEBFULL, 0x4551231950B75FC4ULL, 1ULL};
+        unsigned __int128 adj = static_cast<unsigned __int128>(dst.limbs[0]) + kNegN[0];
+        dst.limbs[0] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + dst.limbs[1] + kNegN[1];
+        dst.limbs[1] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + dst.limbs[2] + kNegN[2];
+        dst.limbs[2] = static_cast<std::uint64_t>(adj);
+        dst.limbs[3] += static_cast<std::uint64_t>(adj >> 64u);
+    } else if (dst.limbs[3] == 0xFFFFFFFFFFFFFFFFULL && dst >= bchaves::core::kCurveOrder) {
+        dst -= bchaves::core::kCurveOrder;
+    }
+}
+
 }  // namespace
 
 int run_kangaroo(const bchaves::system::KangarooOptions& options) {
@@ -941,9 +968,8 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
             for (size_t i = 0; i < kFleetSize; ++i) {
                 const uint32_t j_idx = static_cast<uint32_t>(local_fleet.px[i].limbs[0] & 63ULL);
                 jump_indices[i] = j_idx;
-                local_fleet.dist[i] = bchaves::core::mod_add(
-                    local_fleet.dist[i], g_jump_table[j_idx].distance, bchaves::core::kCurveOrder);
-                local_fleet.dx[i] = bchaves::core::mod_sub(g_jump_table[j_idx].point.x, local_fleet.px[i], bchaves::core::kFieldPrime);
+                add_dist_lazy(local_fleet.dist[i], g_jump_table[j_idx].distance);
+                local_fleet.dx[i] = bchaves::core::mod_sub_k1(g_jump_table[j_idx].point.x, local_fleet.px[i]);
             }
 
             // 2. Única inversão em lote (Montgomery) para toda a frota
@@ -968,22 +994,20 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
                             }
                         }
                         const uint32_t alt_j = (jump_indices[i] + 1u) & 63u;
-                        local_fleet.dist[i] = bchaves::core::mod_add(
-                            local_fleet.dist[i], g_jump_table[alt_j].distance, bchaves::core::kCurveOrder);
+                        add_dist_lazy(local_fleet.dist[i], g_jump_table[alt_j].distance);
                         next_p = g_jump_table[alt_j].point;
                     }
                     local_fleet.px[i] = next_p.x;
                     local_fleet.py[i] = next_p.y;
                 } else {
-                    const bchaves::core::BigInt dy = bchaves::core::mod_sub(jp.y, local_fleet.py[i], bchaves::core::kFieldPrime);
+                    const bchaves::core::BigInt dy = bchaves::core::mod_sub_k1(jp.y, local_fleet.py[i]);
                     const bchaves::core::BigInt s = bchaves::core::mod_mul_k1(dy, local_fleet.dx[i]);
                     const bchaves::core::BigInt s2 = bchaves::core::mod_square_k1(s);
-                    const bchaves::core::BigInt x3 = bchaves::core::mod_sub(
-                        bchaves::core::mod_sub(s2, local_fleet.px[i], bchaves::core::kFieldPrime),
-                        jp.x, bchaves::core::kFieldPrime);
-                    const bchaves::core::BigInt y3 = bchaves::core::mod_sub(
-                        bchaves::core::mod_mul_k1(s, bchaves::core::mod_sub(local_fleet.px[i], x3, bchaves::core::kFieldPrime)),
-                        local_fleet.py[i], bchaves::core::kFieldPrime);
+                    const bchaves::core::BigInt x3 = bchaves::core::mod_sub_k1(
+                        bchaves::core::mod_sub_k1(s2, local_fleet.px[i]), jp.x);
+                    const bchaves::core::BigInt y3 = bchaves::core::mod_sub_k1(
+                        bchaves::core::mod_mul_k1(s, bchaves::core::mod_sub_k1(local_fleet.px[i], x3)),
+                        local_fleet.py[i]);
                     local_fleet.px[i] = x3;
                     local_fleet.py[i] = y3;
                 }
@@ -1125,6 +1149,33 @@ int run_kangaroo(const bchaves::system::KangarooOptions& options) {
     }
 
     return 0;
+}
+
+inline void add_dist_lazy(bchaves::core::BigInt& dst, const bchaves::core::BigInt& delta) noexcept {
+    unsigned __int128 sum = static_cast<unsigned __int128>(dst.limbs[0]) + delta.limbs[0];
+    dst.limbs[0] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[1] + delta.limbs[1];
+    dst.limbs[1] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[2] + delta.limbs[2];
+    dst.limbs[2] = static_cast<std::uint64_t>(sum);
+    sum = (sum >> 64u) + dst.limbs[3] + delta.limbs[3];
+    dst.limbs[3] = static_cast<std::uint64_t>(sum);
+    const std::uint64_t carry = static_cast<std::uint64_t>(sum >> 64u);
+
+    if (carry != 0) {
+        // 2^256 - kCurveOrder = 0x14551231950B75FC4402DA1732FC9BEBF
+        static constexpr std::uint64_t kNegN[3] = {
+            0x402DA1732FC9BEBFULL, 0x4551231950B75FC4ULL, 1ULL};
+        unsigned __int128 adj = static_cast<unsigned __int128>(dst.limbs[0]) + kNegN[0];
+        dst.limbs[0] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + dst.limbs[1] + kNegN[1];
+        dst.limbs[1] = static_cast<std::uint64_t>(adj);
+        adj = (adj >> 64u) + dst.limbs[2] + kNegN[2];
+        dst.limbs[2] = static_cast<std::uint64_t>(adj);
+        dst.limbs[3] += static_cast<std::uint64_t>(adj >> 64u);
+    } else if (dst.limbs[3] == 0xFFFFFFFFFFFFFFFFULL && dst >= bchaves::core::kCurveOrder) {
+        dst -= bchaves::core::kCurveOrder;
+    }
 }
 
 }  // namespace bchaves::engine

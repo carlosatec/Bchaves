@@ -17,16 +17,16 @@ Individual targets are also available (`make test` and `make asan`). Running `ma
 
 ### Test Suites & Coverage
 1. **`crypto_test` (`tests/crypto_test.cpp`)**:
-   - **Field & Curve Arithmetic**: Addition, subtraction, multiplication, addition-chain modular inversion, Jacobian operations, `batch_normalize` infinity handling, and GLV decomposition ($k_1, k_2$ including $n-1$).
-   - **Hashing & Formats**: SHA-256 (multi-block + `hash4`/`hash8` 33B/65B), RIPEMD-160 (`batch4`/`batch8` + multi-block), HASH160, Base58/WIF, BIP-173 Bech32 (`bc1`/`tb1`), P2PKH derivation, `TrapTable` DP hashing, strict CLI contracts, and v6 checkpoint round-trips.
+   - **Field & Curve Arithmetic**: 10,000+ differential checks for `mod_add_k1`, `mod_sub_k1`, 1-pass `mod_mul_k1`/`mod_square_k1` (BMI2/ADX and portable), addition-chain `mod_inv`, `batch_mod_inv_k1`, Jacobian operations, `batch_normalize` infinity handling, and GLV decomposition ($k_1, k_2$ including $n-1$).
+   - **Hashing, Formats & Hardware**: SHA-256 (multi-block + `hash4`/`hash8` 33B/65B), RIPEMD-160 (`batch4`/`batch8` + multi-block), HASH160, Base58/WIF, BIP-173 Bech32 (`bc1`/`tb1`), P2PKH derivation, `TrapTable` DP hashing, `detect_hardware()` idempotency, strict CLI contracts, and v6 checkpoint round-trips.
 2. **`simd_test` (`tests/simd_test.cpp`)**:
-   - **Differential SIMD Validation**: Bit-for-bit verification of compiled `SSE4.1`, `AVX2`, `AVX-512`, `ARM64 NEON`, and `secp256k1_fleet` kernels against the scalar implementation on boundary values and random points.
+   - **Differential SIMD Validation**: Bit-for-bit verification of compiled `SSE4.1`, `AVX2`, `AVX-512`, `ARM64 NEON`, `secp256k1_fleet`, and `AdaptiveCuckooFilter::encode_u64` against the scalar implementation on boundary values and random points.
 3. **`cuckoo_test` (`tests/test_cuckoo_adaptive.cpp`)**:
    - Single and SIMD batch lookups (`> 1024` and odd tails), move semantics, and 100% insertion/lookup recall on small target sets (`1..16` items).
 4. **`stress_test` (`tests/stress_test.cpp`)**:
    - Multi-threaded `SIGINT` stress testing without deadlocks.
 5. **`e2e_test` (`tests/e2e_test.cpp`)**:
-   - Always-active `REQUIRE()` end-to-end puzzle verification across `address` (`sequential`, `hybrid` uncompressed odd-Y with GLV, and `hybrid` compressed), `bsgs`, and `kangaroo` (28-bit 1-thread and 30-bit 2-thread affine fleet).
+   - Always-active `REQUIRE()` end-to-end puzzle verification across 10 scenarios: `address` (`sequential`, `hybrid` uncompressed odd-Y with GLV, `hybrid` compressed even/odd-Y with GLV, and multi-target 64-item `lookup_batch`), `bsgs` (18-bit + 20-bit 4-thread Pure-Affine), and `kangaroo` (28-bit 1-thread, 30-bit 2-thread affine fleet, and `kCurveOrder` wrap).
 6. **`test_crypto_arm64` (`tests/test_crypto_arm64.cpp`)**:
    - Validates ARM64 crypto/NEON paths on ARM64 and scalar fallback dispatch on x86_64.
 
@@ -64,7 +64,7 @@ Expected output includes:
 - Physical and logical core counts
 - L1, L2, L3 cache sizes
 - Total RAM and memory channels
-- SIMD feature flags (SSSE3, SSE4, AVX, AVX2, AVX512, SHA-NI, BMI2, NEON)
+- SIMD feature flags (SSSE3, SSE4, AVX, AVX2, AVX512, SHA-NI, BMI2, ADX, NEON)
 - Detected ISA level
 - NUMA status
 

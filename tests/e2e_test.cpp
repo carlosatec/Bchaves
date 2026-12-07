@@ -221,6 +221,130 @@ void test_kangaroo_multithread_30bit_e2e() {
     std::cout << "  [+] PASSED\n";
 }
 
+void test_address_hybrid_compressed_glv_both_parities_e2e() {
+    std::cout << "[*] E2E: address hybrid compressed + GLV (even-Y & odd-Y)...\n";
+    BigInt even_k, odd_k;
+    for (uint64_t k = 9000; k < 16380; ++k) {
+        auto pt = secp256k1_multiply(BigInt(k));
+        if (!pt.infinity && !pt.y.is_odd() && even_k.is_zero()) even_k = BigInt(k);
+        if (!pt.infinity && pt.y.is_odd() && odd_k.is_zero()) odd_k = BigInt(k);
+        if (!even_k.is_zero() && !odd_k.is_zero()) break;
+    }
+    REQUIRE(!even_k.is_zero() && !odd_k.is_zero());
+
+    for (const BigInt& priv : {even_k, odd_k}) {
+        DerivedKeyInfo info{};
+        REQUIRE(derive_key_info(priv, info));
+        auto target_file = write_temp_file("bchaves_e2e_addr_comp_glv.txt", info.address_compressed);
+        AddressOptions opts;
+        opts.target_path = target_file;
+        opts.bits = 14;
+        opts.threads = 2;
+        opts.mode = SearchMode::hybrid;
+        opts.type = SearchType::compress;
+        opts.endomorphism = true;
+        opts.checkpoint_enabled = false;
+        opts.benchmark = true;
+
+        std::string captured;
+        {
+            CoutCapture cap;
+            int rc = run_address(opts);
+            captured = cap.buffer.str();
+            REQUIRE(rc == 0);
+        }
+        std::filesystem::remove(target_file);
+        REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
+    }
+    std::cout << "  [+] PASSED\n";
+}
+
+void test_address_hybrid_multitarget_e2e() {
+    std::cout << "[*] E2E: address hybrid multi-target (64-item lookup_batch)...\n";
+    DerivedKeyInfo target1{}, target2{};
+    REQUIRE(derive_key_info(BigInt(12345ULL), target1));
+    REQUIRE(derive_key_info(BigInt(9876543210123ULL), target2)); // outside 14-bit range
+
+    auto target_file = write_temp_file(
+        "bchaves_e2e_addr_multi.txt",
+        target1.address_compressed + "\n" + target2.address_compressed);
+    AddressOptions opts;
+    opts.target_path = target_file;
+    opts.bits = 14;
+    opts.threads = 2;
+    opts.mode = SearchMode::hybrid;
+    opts.type = SearchType::compress;
+    opts.checkpoint_enabled = false;
+    opts.benchmark = true;
+
+    std::string captured;
+    {
+        CoutCapture cap;
+        int rc = run_address(opts);
+        captured = cap.buffer.str();
+        REQUIRE(rc == 0);
+    }
+    std::filesystem::remove(target_file);
+    REQUIRE(captured.find(target1.wif_compressed) != std::string::npos);
+    std::cout << "  [+] PASSED\n";
+}
+
+void test_bsgs_multithread_affine_e2e() {
+    std::cout << "[*] E2E: bsgs (20-bit, 4 threads, pure-affine giant steps)...\n";
+    BigInt priv(812345ULL); // in [2^19, 2^20 - 1]
+    DerivedKeyInfo info{};
+    REQUIRE(derive_key_info(priv, info));
+
+    auto target_file = write_temp_file("bchaves_e2e_bsgs_mt.txt", info.pubkey_compressed_hex);
+    BsgsOptions opts;
+    opts.target_path = target_file;
+    opts.bits = 20;
+    opts.threads = 4;
+    opts.max_ram_mb = 64;
+    opts.checkpoint_enabled = false;
+    opts.benchmark = true;
+
+    std::string captured;
+    {
+        CoutCapture cap;
+        int rc = run_bsgs(opts);
+        captured = cap.buffer.str();
+        REQUIRE(rc == 0);
+    }
+    std::filesystem::remove(target_file);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
+    std::cout << "  [+] PASSED\n";
+}
+
+void test_kangaroo_near_curve_order_e2e() {
+    std::cout << "[*] E2E: kangaroo near kCurveOrder (add_dist_lazy wrap)...\n";
+    const BigInt start = kCurveOrder - BigInt(1ULL << 22);
+    const BigInt end = kCurveOrder - BigInt(1);
+    const BigInt priv = kCurveOrder - BigInt(1234567ULL);
+    DerivedKeyInfo info{};
+    REQUIRE(derive_key_info(priv, info));
+
+    auto target_file = write_temp_file("bchaves_e2e_kangaroo_wrap.txt", info.pubkey_compressed_hex);
+    KangarooOptions opts;
+    opts.target_path = target_file;
+    opts.range = bigint_to_hex(start, 32) + ":" + bigint_to_hex(end, 32);
+    opts.threads = 2;
+    opts.max_ram_mb = 64;
+    opts.checkpoint_enabled = false;
+    opts.benchmark = true;
+
+    std::string captured;
+    {
+        CoutCapture cap;
+        int rc = run_kangaroo(opts);
+        captured = cap.buffer.str();
+        REQUIRE(rc == 0);
+    }
+    std::filesystem::remove(target_file);
+    REQUIRE(captured.find(info.wif_compressed) != std::string::npos);
+    std::cout << "  [+] PASSED\n";
+}
+
 } // namespace
 
 int main() {
@@ -228,9 +352,13 @@ int main() {
     test_address_sequential_e2e();
     test_address_hybrid_uncompressed_odd_y_e2e();
     test_address_hybrid_compressed_e2e();
+    test_address_hybrid_compressed_glv_both_parities_e2e();
+    test_address_hybrid_multitarget_e2e();
     test_bsgs_e2e();
+    test_bsgs_multithread_affine_e2e();
     test_kangaroo_e2e();
     test_kangaroo_multithread_30bit_e2e();
+    test_kangaroo_near_curve_order_e2e();
     std::cout << "\n[+] ALL E2E ENGINE TESTS PASSED\n";
     return 0;
 }

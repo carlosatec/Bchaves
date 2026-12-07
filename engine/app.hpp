@@ -21,6 +21,8 @@ namespace bchaves::engine {
 struct AddressMatcher {
     std::vector<std::array<std::uint8_t, 20>> hashes;
     std::unique_ptr<bchaves::core::AdaptiveCuckooFilter> filter;
+    std::uint64_t single_target_prefix = 0;
+    bool single_target = false;
 };
 
 int run_address(const bchaves::system::AddressOptions& options);

@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <thread>
 #include <fstream>
@@ -84,6 +85,9 @@ namespace {
 #ifndef bit_BMI2
 #define bit_BMI2 (1 << 8)
 #endif
+#ifndef bit_ADX
+#define bit_ADX (1 << 19)
+#endif
 #endif
 
 std::string detect_cpu_brand() {
@@ -122,6 +126,12 @@ std::string detect_cpu_brand() {
             }
         }
     }
+#elif defined(__APPLE__)
+    char buf[256]{};
+    size_t size = sizeof(buf);
+    if (sysctlbyname("machdep.cpu.brand_string", buf, &size, nullptr, 0) == 0 && buf[0] != '\0') {
+        brand = buf;
+    }
 #endif
     return brand;
 }
@@ -138,7 +148,11 @@ std::string parse_cpu_vendor(const std::string& brand) {
     if (lower.find("amd") != std::string::npos || lower.find("authenticamd") != std::string::npos) {
         return "AuthenticAMD";
     }
-    if (lower.find("arm") != std::string::npos) {
+    if (lower.find("apple") != std::string::npos) {
+        return "Apple";
+    }
+    if (lower.find("arm") != std::string::npos || lower.find("cortex") != std::string::npos ||
+        lower.find("neoverse") != std::string::npos) {
         return "ARM";
     }
     return "Unknown";
@@ -150,15 +164,19 @@ std::string parse_cpu_family(const std::string& brand) {
     for (char c : brand) {
         lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
     }
+    if (lower.find("core ultra") != std::string::npos) return "Core Ultra";
     if (lower.find("core i9") != std::string::npos) return "Core i9";
     if (lower.find("core i7") != std::string::npos) return "Core i7";
     if (lower.find("core i5") != std::string::npos) return "Core i5";
     if (lower.find("core i3") != std::string::npos) return "Core i3";
     if (lower.find("xeon") != std::string::npos) return "Xeon";
+    if (lower.find("epyc") != std::string::npos) return "EPYC";
+    if (lower.find("threadripper") != std::string::npos) return "Threadripper";
     if (lower.find("ryzen 9") != std::string::npos) return "Ryzen 9";
     if (lower.find("ryzen 7") != std::string::npos) return "Ryzen 7";
     if (lower.find("ryzen 5") != std::string::npos) return "Ryzen 5";
     if (lower.find("ryzen 3") != std::string::npos) return "Ryzen 3";
+    if (lower.find("neoverse") != std::string::npos) return "Neoverse";
     if (lower.find("cortex-a") != std::string::npos) {
         std::size_t pos = lower.find("cortex-a");
         if (pos != std::string::npos && pos + 8 < lower.size()) {
@@ -173,11 +191,12 @@ std::string parse_cpu_family(const std::string& brand) {
         return "Cortex-A";
     }
     if (lower.find("apple") != std::string::npos) {
+        if (lower.find("m4") != std::string::npos) return "Apple M4";
+        if (lower.find("m3") != std::string::npos) return "Apple M3";
+        if (lower.find("m2") != std::string::npos) return "Apple M2";
         if (lower.find("m1 pro") != std::string::npos) return "Apple M1 Pro";
         if (lower.find("m1 max") != std::string::npos) return "Apple M1 Max";
         if (lower.find("m1") != std::string::npos) return "Apple M1";
-        if (lower.find("m2") != std::string::npos) return "Apple M2";
-        if (lower.find("m3") != std::string::npos) return "Apple M3";
         return "Apple Silicon";
     }
     return "Unknown";
@@ -232,6 +251,7 @@ std::uint32_t detect_cpu_features() {
     }
     if (regs[1] & (1 << 29)) features |= cpu_sha_ni;
     if (regs[1] & (1 << 8)) features |= cpu_bmi2;
+    if (regs[1] & (1 << 19)) features |= cpu_adx;
 #elif defined(__GNUC__) && (defined(__i386__) || defined(__x86_64__))
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     bool avx_os_ok = false;
@@ -255,6 +275,9 @@ std::uint32_t detect_cpu_features() {
 #endif
 #ifdef bit_BMI2
         if (ebx & bit_BMI2) features |= cpu_bmi2;
+#endif
+#ifdef bit_ADX
+        if (ebx & bit_ADX) features |= cpu_adx;
 #endif
     }
 #elif defined(__aarch64__) && defined(__linux__)
@@ -376,6 +399,14 @@ void detect_all_caches(std::uint32_t& l1, std::uint32_t& l2, std::uint32_t& l3) 
             query_cpuid_caches(0x8000001Du, l1, l2, l3, got_l1, got_l2, got_l3);
         }
     }
+#elif defined(__APPLE__)
+    std::uint64_t val = 0;
+    size_t sz = sizeof(val);
+    if (sysctlbyname("hw.l1dcachesize", &val, &sz, nullptr, 0) == 0 && val > 0) l1 = static_cast<std::uint32_t>(val);
+    sz = sizeof(val);
+    if (sysctlbyname("hw.l2cachesize", &val, &sz, nullptr, 0) == 0 && val > 0) l2 = static_cast<std::uint32_t>(val);
+    sz = sizeof(val);
+    if (sysctlbyname("hw.l3cachesize", &val, &sz, nullptr, 0) == 0 && val > 0) l3 = static_cast<std::uint32_t>(val);
 #endif
 }
 
@@ -459,6 +490,14 @@ std::uint32_t detect_physical_cores() {
         }
         physical = unique_cores.empty() ? logical : static_cast<std::uint32_t>(unique_cores.size());
     }
+#elif defined(__APPLE__)
+    int phys = 0;
+    size_t sz = sizeof(phys);
+    if (sysctlbyname("hw.physicalcpu", &phys, &sz, nullptr, 0) == 0 && phys > 0) {
+        physical = static_cast<std::uint32_t>(phys);
+    } else {
+        physical = logical;
+    }
 #else
     physical = logical;
 #endif
@@ -467,18 +506,6 @@ std::uint32_t detect_physical_cores() {
     physical = logical;
 #endif
     return std::max(1u, physical);
-}
-
-bool detect_smt_enabled() {
-#if defined(__aarch64__)
-    return false;
-#elif defined(_WIN32) || defined(__linux__)
-    std::uint32_t logical = std::thread::hardware_concurrency();
-    std::uint32_t physical = detect_physical_cores();
-    return logical > physical;
-#else
-    return false;
-#endif
 }
 
 std::uint32_t detect_numa_nodes() {
@@ -503,54 +530,11 @@ std::uint32_t detect_numa_nodes() {
 }
 
 std::uint32_t detect_memory_channels() {
-    std::uint32_t channels = 2; // Default
-#if defined(_WIN32)
-    // WMI query for memory channels (simplified)
-    channels = 2;
-#elif defined(__linux__)
-    // Read from dmidecode if available
-    std::ifstream meminfo("/proc/meminfo");
-    if (meminfo.is_open()) {
-        std::string line;
-        while (std::getline(meminfo, line)) {
-            if (line.find("MemTotal:") != std::string::npos) {
-                // Estimate channels from total memory
-                std::size_t colon = line.find(':');
-                if (colon != std::string::npos) {
-                    try {
-                        std::string val = line.substr(colon + 1);
-                        std::uint64_t kb = static_cast<std::uint64_t>(std::stoull(val));
-                        std::uint64_t gb = kb / (1024 * 1024);
-                        if (gb >= 32) channels = 4;
-                        else if (gb >= 16) channels = 2;
-                        else channels = 1;
-                    } catch (...) {}
-                }
-                break;
-            }
-        }
-    }
-#endif
-    return channels;
+    return 0; // Unknown without SMBIOS/DMI privileges
 }
 
 std::uint32_t detect_memory_gen() {
-    std::uint32_t gen = 4; // Default DDR4
-#if defined(__linux__)
-    std::ifstream meminfo("/proc/meminfo");
-    if (meminfo.is_open()) {
-        std::string line;
-        while (std::getline(meminfo, line)) {
-            if (line.find("MemTotal:") != std::string::npos) {
-                // Check for DDR5 indicator in dmesg or elsewhere
-                // For now, default to DDR4, could enhanced with dmidecode
-                gen = 4;
-                break;
-            }
-        }
-    }
-#endif
-    return gen;
+    return 0; // Unknown without SMBIOS/DMI privileges
 }
 
 std::uint64_t get_linux_cgroup_limit() {
@@ -675,40 +659,47 @@ std::uint64_t detect_available_ram() {
 }  // namespace
 
 HardwareInfo detect_hardware() {
-    HardwareInfo info;
-    
-    // Detect CPU brand and parse
-    const std::string brand = detect_cpu_brand();
-    info.cpu_vendor = parse_cpu_vendor(brand);
-    info.cpu_family = parse_cpu_family(brand);
-    info.cpu_model = parse_cpu_model(brand);
-    
-    // Core counts
-    info.num_logical_cores = std::thread::hardware_concurrency();
-    if (info.num_logical_cores == 0) info.num_logical_cores = 1;
-    info.num_physical_cores = detect_physical_cores();
-    info.num_cores = info.num_logical_cores;
-    info.is_smt_enabled = detect_smt_enabled();
-    
-    // Memory
-    info.ram_total = detect_total_ram();
+    static std::once_flag init_once;
+    static HardwareInfo cached;
+    std::call_once(init_once, []() {
+        const std::string brand = detect_cpu_brand();
+        cached.cpu_vendor = parse_cpu_vendor(brand);
+        cached.cpu_family = parse_cpu_family(brand);
+        cached.cpu_model = parse_cpu_model(brand);
+
+        cached.num_logical_cores = std::thread::hardware_concurrency();
+        if (cached.num_logical_cores == 0) cached.num_logical_cores = 1;
+#if defined(__linux__)
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+            const int avail = CPU_COUNT(&cpuset);
+            if (avail > 0 && static_cast<std::uint32_t>(avail) < cached.num_logical_cores) {
+                cached.num_logical_cores = static_cast<std::uint32_t>(avail);
+            }
+        }
+#endif
+        cached.num_physical_cores = std::min(detect_physical_cores(), cached.num_logical_cores);
+        cached.num_cores = cached.num_logical_cores;
+        cached.is_smt_enabled = cached.num_logical_cores > cached.num_physical_cores;
+
+        cached.ram_total = detect_total_ram();
+        cached.memory_channels = detect_memory_channels();
+        cached.memory_gen = detect_memory_gen();
+
+        cached.features = detect_cpu_features();
+        cached.isa_level = detect_isa_level(cached.features);
+
+        auto cache = detect_cache_sizes();
+        cached.l1_cache = cache.first;
+        cached.l2_cache = cache.second;
+        cached.l3_cache = detect_l3_cache();
+
+        cached.is_numa = detect_numa_nodes() > 1;
+    });
+
+    HardwareInfo info = cached;
     info.ram_available = detect_available_ram();
-    info.memory_channels = detect_memory_channels();
-    info.memory_gen = detect_memory_gen();
-    
-    // CPU features
-    info.features = detect_cpu_features();
-    info.isa_level = detect_isa_level(info.features);
-    
-    // Cache sizes
-    auto cache = detect_cache_sizes();
-    info.l1_cache = cache.first;
-    info.l2_cache = cache.second;
-    info.l3_cache = detect_l3_cache();
-    
-    // NUMA
-    info.is_numa = detect_numa_nodes() > 1;
-    
     return info;
 }
 
@@ -751,15 +742,17 @@ TuneProfile tune_for(const HardwareInfo& hardware, AutoTuneProfile profile, std:
     
     // CPU-specific tuning adjustments
     float cpu_multiplier = 1.0f;
-    if (hardware.cpu_family.find("Xeon") != std::string::npos) {
+    if (hardware.cpu_family.find("Xeon") != std::string::npos ||
+        hardware.cpu_family.find("EPYC") != std::string::npos ||
+        hardware.cpu_family.find("Threadripper") != std::string::npos ||
+        hardware.cpu_family.find("Neoverse") != std::string::npos ||
+        hardware.cpu_family.find("Apple") != std::string::npos) {
         cpu_multiplier = 2.0f;
     } else if (hardware.cpu_family.find("Core i7") != std::string::npos ||
-               hardware.cpu_family.find("Core i9") != std::string::npos) {
+               hardware.cpu_family.find("Core i9") != std::string::npos ||
+               hardware.cpu_family.find("Core Ultra") != std::string::npos ||
+               hardware.cpu_family.find("Ryzen") != std::string::npos) {
         cpu_multiplier = 1.5f;
-    } else if (hardware.cpu_family.find("Ryzen") != std::string::npos) {
-        cpu_multiplier = 1.5f;
-    } else if (hardware.cpu_family.find("Apple") != std::string::npos) {
-        cpu_multiplier = 2.0f;
     }
     
     // Apply profile
