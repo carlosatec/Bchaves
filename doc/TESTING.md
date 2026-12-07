@@ -17,16 +17,18 @@ Individual targets are also available (`make test` and `make asan`). Running `ma
 
 ### Test Suites & Coverage
 1. **`crypto_test` (`tests/crypto_test.cpp`)**:
-   - **Field & Curve Arithmetic**: Addition, subtraction, multiplication, modular inversion, Jacobian operations, and GLV decomposition ($k_1, k_2$).
-   - **Hashing & Formats**: SHA-256, RIPEMD-160, HASH160, Base58/WIF, P2PKH compressed/uncompressed derivation, CLI contracts, and v6 checkpoint round-trips (including `batch_size > 1024`).
+   - **Field & Curve Arithmetic**: Addition, subtraction, multiplication, addition-chain modular inversion, Jacobian operations, `batch_normalize` infinity handling, and GLV decomposition ($k_1, k_2$ including $n-1$).
+   - **Hashing & Formats**: SHA-256 (multi-block + `hash4`/`hash8` 33B/65B), RIPEMD-160 (`batch4`/`batch8` + multi-block), HASH160, Base58/WIF, BIP-173 Bech32 (`bc1`/`tb1`), P2PKH derivation, `TrapTable` DP hashing, strict CLI contracts, and v6 checkpoint round-trips.
 2. **`simd_test` (`tests/simd_test.cpp`)**:
    - **Differential SIMD Validation**: Bit-for-bit verification of compiled `SSE4.1`, `AVX2`, `AVX-512`, `ARM64 NEON`, and `secp256k1_fleet` kernels against the scalar implementation on boundary values and random points.
 3. **`cuckoo_test` (`tests/test_cuckoo_adaptive.cpp`)**:
-   - Single and SIMD batch lookups plus 100% insertion/lookup recall on small target sets (`1..16` items).
+   - Single and SIMD batch lookups (`> 1024` and odd tails), move semantics, and 100% insertion/lookup recall on small target sets (`1..16` items).
 4. **`stress_test` (`tests/stress_test.cpp`)**:
    - Multi-threaded `SIGINT` stress testing without deadlocks.
 5. **`e2e_test` (`tests/e2e_test.cpp`)**:
-   - Deterministic end-to-end puzzle verification across `address` (`sequential` + `hybrid` uncompressed odd-Y with GLV), `bsgs`, and `kangaroo`.
+   - Always-active `REQUIRE()` end-to-end puzzle verification across `address` (`sequential`, `hybrid` uncompressed odd-Y with GLV, and `hybrid` compressed), `bsgs`, and `kangaroo` (28-bit 1-thread and 30-bit 2-thread affine fleet).
+6. **`test_crypto_arm64` (`tests/test_crypto_arm64.cpp`)**:
+   - Validates ARM64 crypto/NEON paths on ARM64 and scalar fallback dispatch on x86_64.
 
 ## 📊 Benchmarking
 
@@ -73,7 +75,7 @@ Test on different architectures to verify ISA-aware optimizations:
 
 ## 🔍 Sanitizers & Offline Formal Verification
 
-- **AddressSanitizer + UndefinedBehaviorSanitizer (`make asan`)**: Runs all 5 test suites with `-fsanitize=address,undefined` and native ISA flags (`$(ARCH_FLAGS)`) to catch memory leaks, buffer/stack overflows, and alignment/UB issues.
+- **AddressSanitizer + UndefinedBehaviorSanitizer (`make asan`)**: Runs all 6 test suites with `-fsanitize=address,undefined` and native ISA flags (`$(ARCH_FLAGS)`) to catch memory leaks, buffer/stack overflows, and alignment/UB issues.
 - **Offline Formal Verification (`make verify-formal`)**: Optional Lean 4 check in `formal/` verifying the Secp256k1 Crandall reduction, GLV constants/lattice, and 64-bit carry/borrow conditions with zero runtime overhead.
 
 ---

@@ -62,17 +62,11 @@ Located in `core/secp256k1.cpp`, `core/secp256k1.hpp`, `core/secp256k1_fleet.hpp
 
 ### Hash Functions
 
-Located in `core/hash.cpp` and `core/hash.hpp`:
+Located in `core/hash.cpp`, `core/hash.hpp`, `core/ripemd160.hpp`, `core/sha256-arm64.cpp`, and `core/ripemd160-neon.cpp`:
 
-- **SHA-256**: Full implementation with ISA-specific SIMD and Hardware acceleration.
-- **Per-ISA Implementations**:
-  - `core/sha256-sse4.cpp`: SSE4.1/4.2 optimized.
-  - `core/sha256-avx2.cpp`: AVX2 (256-bit) optimized.
-  - `core/sha256-arm64.cpp`: **ARMv8 Crypto Extensions** hardware acceleration (using `vsha256hq_u32`).
-- **RIPEMD-160**:
-  - `core/ripemd160-sse4.cpp`, `core/ripemd160-avx2.cpp`, `core/ripemd160-neon.cpp`: Multi-lane vectorized RIPEMD-160 kernels (`ripemd160_batch8` and NEON 4x).
-- **SIMD Serialization**: `core/simd_hashing.hpp` provides vectorized big-endian byte-swap helpers (`store_bigint_be32`).
-- **Address Derivation**: P2PKH address generation from public keys with multi-arch dispatch.
+- **SHA-256**: Scalar + isolated `[[gnu::noinline]]` SIMD kernels (`hash4` SSSE3 and `hash8` AVX2 with rolling `W[16]` schedule) plus `core/sha256-arm64.cpp` (**ARMv8 Crypto Extensions** hardware acceleration via `vsha256hq_u32` and runtime `AT_HWCAP` / `sysctlbyname` dispatch).
+- **RIPEMD-160**: Multi-block scalar, SSE2 4-way (`ripemd160_batch4`), 5×16 unrolled AVX2 8-way (`ripemd160_batch8`), and ARM NEON 4-way (`core/ripemd160-neon.cpp`).
+- **SIMD Serialization & Base58**: `core/simd_hashing.hpp` provides vectorized big-endian byte-swap helpers (`store_bigint_be32`), while `core/base58.cpp` handles Base58/Base58Check encoding.
 
 ### Adaptive Cuckoo Filter
 
@@ -104,9 +98,9 @@ The engine layer orchestrates search algorithms and target matching.
 
 ### Kangaroo Fleet & Trap Persistence (`engine/kangaroo.cpp`)
 
-- **Deterministic Per-Lane Jumps**: Each kangaroo lane in the SoA fleet selects its own jump point (`x % 64`), maintaining 100% valid Markov walks across `AVX-512`, `AVX2`, `SSE4.1`, and `ARM64` lanes.
-- **Range-Adaptive Scaling**: Jump table exponents and Distinguished Point bit masks automatically scale to the target range width.
-- **RAM + Disk Collision Lookup**: Distinguished points are buffered in thread-local queues, filtered via `AdaptiveCuckooFilter`, stored in 64 sharded `TrapTable`s (`core/hash_table.hpp`), and merged atomically (`.tmp` + rename) to sorted shard files on disk (`lookup_trap_on_disk` with `mmap` on Linux and `ifstream` fallback elsewhere).
+- **Pure-Affine Fleet Model**: Each worker runs 512 affine kangaroos (`kFleetSize = 512`) batched through a single Montgomery inversion (`batch_mod_inv_k1`, ~6 mults/hop), with van Oorschot-Wiener distributed initialization and `gcd = 1` mixed-parity jump tables.
+- **Range-Adaptive Scaling**: Jump table exponents and Distinguished Point bit masks automatically scale to the target range width (`mod_add` mod `kCurveOrder`).
+- **RAM + Disk Collision Lookup**: Distinguished points are buffered in thread-local 64-entry queues (flushed amortised every 32 iterations or when full), filtered via `AdaptiveCuckooFilter`, stored in 64 sharded 64-byte `TrapTable`s (`core/hash_table.hpp` with SplitMix64 DP hashing), and merged atomically (`.tmp` + rename/`MoveFileExA`) to sorted `TRAP_VERSION = 4` shard files bound to `range_start`, `range_end`, and `target_y` (`mmap` on POSIX / `CreateFileMappingA` on Windows).
 
 ### Engine Orchestration (`engine/app.cpp`)
 

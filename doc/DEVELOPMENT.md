@@ -11,16 +11,17 @@ The `Makefile` supports several targets:
 - `make address`: Builds only the address search engine.
 - `make bsgs`: Builds only the BSGS engine.
 - `make kangaroo`: Builds only the Kangaroo engine.
-- `make test`: Builds and runs all 5 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`).
+- `make test`: Builds and runs all 6 test suites (`crypto_test`, `simd_test`, `cuckoo_test`, `stress_test`, `e2e_test`, `test_crypto_arm64`).
 - `make debug`: Builds engines with `-g -O0 -DDEBUG`.
-- `make asan`: Builds and runs all 5 test suites with `-fsanitize=address,undefined`.
+- `make asan`: Builds and runs all 6 test suites with `-fsanitize=address,undefined` in isolated `build/obj/asan/`.
+- `make pgo-gen` / `make pgo-use`: Two-step Profile-Guided Optimization build (`build/obj/pgo/`).
 - `make verify-formal`: Runs offline Lean 4 proofs in `formal/` via `lake build` (optional).
 - `make clean`: Removes the `build/` directory.
 
 ### Environment Variables
-- `CXX`: Define the C++ compiler (default: `g++`).
-- `CXXFLAGS`: Override default flags (default: `-std=c++17 -O3 -flto -Wall -Wextra`).
-- `ARCH`: Build for specific architecture (e.g., `ARCH=sse2` for legacy CPUs).
+- `CXX`: Define the C++ compiler (default: `g++`; supports `clang++` with `-flto=thin`).
+- `CXXFLAGS`: Override default flags (default: `-std=c++17 -O3 -flto=auto -pthread -funroll-loops -fomit-frame-pointer -Wall -Wextra`).
+- `ARCH`: Build for specific architecture (e.g., `ARCH=sse2` uses `-march=x86-64 -msse2 -mno-avx` in `build/obj/release-sse2/`).
 
 ### Build Examples
 ```bash
@@ -40,7 +41,7 @@ Bchaves is organized into four main layers:
 
 1. **`core/`**: Low-level primitives.
    - `secp256k1` & `secp256k1_fleet`: Scalar + vectorized (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`) ECC arithmetic.
-   - `hash` & `ripemd160`: SHA-256 and RIPEMD-160 implementations with ISA-specific optimizations (`sse4`, `avx`, `avx2`, `avx512`, `arm64`/`neon`).
+   - `hash.cpp`, `ripemd160.hpp`, `sha256-arm64.cpp`, `ripemd160-neon.cpp`: SHA-256 and RIPEMD-160 implementations with isolated per-ISA optimizations (`ssse3`, `avx2`, `arm64`/`neon`).
    - `adaptive_filter`, `cuckoo`, `flat_map`, `hash_table`: Probability filters and open-addressing hash tables.
 2. **`engine/`**: High-level search algorithms (`address.cpp`, `bsgs.cpp`, `kangaroo.cpp`, `app.cpp`).
    - Orchestrates threads, batching, trap persistence, and target matching.
@@ -51,7 +52,7 @@ Bchaves is organized into four main layers:
 
 ## 🧪 Testing
 
-We run five specialized test suites plus ASan/UBSan verification after changes to `core/`, `engine/`, or `system/`:
+We run six specialized test suites plus ASan/UBSan verification after changes to `core/`, `engine/`, or `system/`:
 
 ```bash
 make test
@@ -59,11 +60,12 @@ make asan
 ```
 
 ### Adding New Tests
-- **`tests/crypto_test.cpp`**: Scalar field arithmetic, GLV decomposition, hashing, Bitcoin formats, CLI, and checkpoints.
+- **`tests/crypto_test.cpp`**: Scalar field arithmetic, addition-chain `mod_inv`, GLV decomposition, SHA-256/RIPEMD-160 batch kernels, Bech32/Base58 formats, `TrapTable`, CLI, and checkpoints.
 - **`tests/simd_test.cpp`**: Bit-for-bit differential verification of compiled SIMD kernels (`SSE4.1`, `AVX2`, `AVX-512`, `ARM64`, `Fleet`) against scalar reference.
-- **`tests/test_cuckoo_adaptive.cpp`**: `AdaptiveCuckooFilter` insertion, batch lookup, and small-set recall.
+- **`tests/test_cuckoo_adaptive.cpp`**: `AdaptiveCuckooFilter` insertion, move semantics, batch lookup (`> 1024`), and small-set recall.
 - **`tests/stress_test.cpp`**: Concurrent `SIGINT` signal-handling safety.
-- **`tests/e2e_test.cpp`**: Deterministic end-to-end puzzle searches (`address`, `bsgs`, `kangaroo`).
+- **`tests/e2e_test.cpp`**: Deterministic end-to-end puzzle searches (`address` sequential/hybrid, `bsgs`, `kangaroo` 1-thread and multi-thread).
+- **`tests/test_crypto_arm64.cpp`**: ARM64 crypto dispatch and scalar fallback validation.
 
 ## 🚀 Performance Profiling
 
